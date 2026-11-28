@@ -97,6 +97,7 @@ class VideoInfo:
     channel_title: str | None = None  # the channel the video is on (from its watch page)
     channel_url: str | None = None
     channel_id: str | None = None  # the channel the video is on (UC...), from its watch page
+    gone: bool = False  # the watch page says the video does not exist (deleted) or is private
 
 
 @dataclass
@@ -375,6 +376,19 @@ def parse_rss(xml_text: str) -> tuple[list[VideoRef], str | None]:
     return refs, root.findtext("a:title", namespaces=ATOM_NS)
 
 
+def _gone_playability(status: dict) -> bool:
+    """Deleted / never existed (status ERROR, checked on a real page) or private. A bot check
+    (LOGIN_REQUIRED "Sign in to confirm you're not a bot") is not."""
+    if not status:
+        return False
+    if status.get("status") == "ERROR":
+        return True
+    if status.get("status") == "LOGIN_REQUIRED":
+        blob = json.dumps({k: status.get(k) for k in ("reason", "messages")}, ensure_ascii=False)
+        return "非公開" in blob or "private" in blob.lower()
+    return False
+
+
 def _members_only_playability(status: dict) -> bool:
     if not status or status.get("status") in (None, "OK"):
         return False
@@ -445,6 +459,7 @@ def classify_video(player: dict | None, ref: VideoRef) -> VideoInfo:
         channel_title=details.get("author") or text_of(micro.get("ownerChannelName")) or None,
         channel_url=(micro.get("ownerProfileUrl") or "").replace("http://", "https://", 1) or None,
         channel_id=details.get("channelId") or micro.get("externalChannelId") or None,
+        gone=_gone_playability(status),
     )
 
 
@@ -575,6 +590,119 @@ def membership_status(data: dict) -> str:
             if title in JOIN_BUTTON_TITLES:
                 return "not_member"
     return "unknown"
+
+
+# --------------------------------------------------------------------------- live chat
+
+# /live_chat?v=ID&is_popout=1 (the page of the chat's pop-out window) carries the chat in its
+# ytInitialData: the most recent items (some 60, checked on a free chat: 39 hours of it) and the
+# pinned message, the same without cookies.
+CHAT_KINDS = {
+    "liveChatTextMessageRenderer": "chat",
+    "liveChatPaidMessageRenderer": "superchat",
+    "liveChatPaidStickerRenderer": "sticker",
+    "liveChatMembershipItemRenderer": "membership",
+}
+PINNED_BANNER = "LIVE_CHAT_BANNER_TYPE_PINNED_MESSAGE"
+CHAT_TIMEOUT = (5, 15)
+
+
+class ChatUnavailable(YouTubeError):
+    """The chat page answered without a live chat (chat turned off, stream ended or removed)."""
+
+
+@dataclass
+class ChatMessage:
+    id: str
+    author: str
+    author_id: str | None
+    text: str
+    at: datetime | None
+    kind: str = "chat"  # see CHAT_KINDS
+    pinned: bool = False  # the message shown in the chat's pinned banner
+
+
+@dataclass
+class ChatPage:
+    messages: list[ChatMessage]  # the chat's items, oldest first
+    pinned: list[ChatMessage]  # what the pinned banner shows
+    oldest: datetime | None  # the oldest and newest item of anyone in the page
+    newest: datetime | None
+    items: int = 0
+
+
+def chat_text(obj: Any) -> str:
+    """A chat message's text, emoji included: the character itself, or the :shortcut: of the
+    channel's own emoji."""
+    if not obj:
+        return ""
+    if isinstance(obj, str):
+        return obj
+    if "simpleText" in obj:
+        return obj["simpleText"]
+    parts = []
+    for run in obj.get("runs", []):
+        emoji = run.get("emoji")
+        if isinstance(emoji, dict):
+            shortcuts = [s for s in emoji.get("shortcuts") or [] if isinstance(s, str)]
+            if emoji.get("isCustomEmoji") or not emoji.get("emojiId"):
+                parts.append(shortcuts[0] if shortcuts else "")
+            else:
+                parts.append(str(emoji["emojiId"]))
+            continue
+        parts.append(text_of({"runs": [run]}))
+    return "".join(parts)
+
+
+def _usec_time(value: Any) -> datetime | None:
+    try:
+        return datetime.fromtimestamp(int(value) / 1_000_000, tz=timezone.utc)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def _chat_message(key: str, item: dict, pinned: bool = False) -> ChatMessage | None:
+    kind = CHAT_KINDS.get(key)
+    if kind is None or not isinstance(item, dict) or not item.get("id"):
+        return None
+    text = chat_text(item.get("message"))
+    if kind in ("superchat", "sticker"):
+        amount = text_of(item.get("purchaseAmountText"))
+        sticker = _dig(item, "sticker", "accessibility", "accessibilityData", "label") or ""
+        text = " ".join(p for p in (f"[{amount}]" if amount else "", text or sticker) if p)
+    elif kind == "membership":
+        header = chat_text(item.get("headerPrimaryText")) or chat_text(item.get("headerSubtext"))
+        text = " ".join(p for p in (header, text) if p)
+    return ChatMessage(
+        id=str(item["id"]), author=text_of(item.get("authorName")),
+        author_id=item.get("authorExternalChannelId"), text=text,
+        at=_usec_time(item.get("timestampUsec")), kind=kind, pinned=pinned,
+    )
+
+
+def parse_chat(renderer: dict) -> ChatPage:
+    """The items and pinned message of a liveChatRenderer (or a get_live_chat continuation)."""
+    messages: list[ChatMessage] = []
+    pinned: list[ChatMessage] = []
+    times: list[datetime] = []
+    for action in renderer.get("actions") or []:
+        if not isinstance(action, dict):
+            continue
+        for key, item in (_dig(action, "addChatItemAction", "item") or {}).items():
+            if not isinstance(item, dict):
+                continue
+            if item.get("authorExternalChannelId") and (at := _usec_time(item.get("timestampUsec"))):
+                times.append(at)  # people's items only: YouTube's own notes are stamped "now"
+            if message := _chat_message(key, item):
+                messages.append(message)
+        banner = _dig(action, "addBannerToLiveChatCommand", "bannerRenderer", "liveChatBannerRenderer")
+        if isinstance(banner, dict) and banner.get("bannerType", PINNED_BANNER) == PINNED_BANNER:
+            for key, item in (banner.get("contents") or {}).items():
+                if message := _chat_message(key, item, pinned=True):
+                    pinned.append(message)
+    epoch = datetime.min.replace(tzinfo=timezone.utc)
+    messages.sort(key=lambda m: m.at or epoch)
+    return ChatPage(messages, pinned, min(times, default=None), max(times, default=None), len(times))
 
 
 # --------------------------------------------------------------------------- cookies
@@ -822,6 +950,26 @@ class YouTubeClient:
         if getattr(self, "_thumbs", None) is None:
             self._thumbs = self._new_session()  # no YouTube cookies
         return self._thumbs
+
+    def fetch_chat(self, video_id: str) -> ChatPage:
+        """The recent items and the pinned message of a stream's live chat (no cookies: the
+        chat reads the same to anyone, also when only members may write in it)."""
+        url = f"{BASE}/live_chat"
+        try:
+            resp = self._thumb_session().get(url, params={"v": video_id, "is_popout": "1", "hl": "ja",
+                                                          "gl": "JP"}, timeout=CHAT_TIMEOUT)
+        except (requests.RequestException, ValueError) as exc:
+            raise YouTubeError(f"GET /live_chat failed: {exc.__class__.__name__}") from None
+        if resp.status_code != 200:
+            raise YouTubeError(f"GET /live_chat -> HTTP {resp.status_code}")
+        data = extract_initial_data(resp.text)
+        if data is None:
+            raise YouTubeError("ytInitialData not found on /live_chat")
+        renderer = _dig(data, "contents", "liveChatRenderer")
+        if not isinstance(renderer, dict):
+            note = text_of(_dig(data, "contents", "messageRenderer", "text"))
+            raise ChatUnavailable(f"no live chat on /live_chat{f' ({note[:80]})' if note else ''}")
+        return parse_chat(renderer)
 
     def fetch_video_info(self, ref: VideoRef) -> VideoInfo:
         try:

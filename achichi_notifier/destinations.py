@@ -18,9 +18,13 @@ MAIN = "main"
 # to the .env destination ("main") only, unless a `dest add` destination lists them in --kinds:
 # collab = start notices of `watch` streams on other channels; thumbnail = a changed thumbnail
 # of this channel's videos, shorts or streams.
-KIND_CHOICES = ("video", "short", "live", "post", "member_post", "collab", "thumbnail")
+# chat (this channel's messages in a live chat registered with `chat`, see chat.py) goes only to
+# a `dest add` destination whose --kinds lists it: never to main, never by default.
+KIND_CHOICES = ("video", "short", "live", "post", "member_post", "collab", "thumbnail", "chat")
 OPT_IN_KINDS = ("collab", "thumbnail")
-DEFAULT_KINDS = tuple(k for k in KIND_CHOICES if k not in OPT_IN_KINDS)
+DEST_ONLY_KINDS = ("chat",)
+DEFAULT_KINDS = tuple(k for k in KIND_CHOICES if k not in OPT_IN_KINDS + DEST_ONLY_KINDS)
+MAIN_KINDS = tuple(k for k in KIND_CHOICES if k not in DEST_ONLY_KINDS)
 CHANNEL_GROUPS = ("video", "short", "live", "post")
 # Destination kind -> the kind whose mention it uses when it has none of its own.
 MENTION_FALLBACK = {"member_post": "post", "collab": "live"}
@@ -36,7 +40,7 @@ class Destination:
     name: str
     channels: dict[str, str]  # "default" and/or video/short/live/post -> channel id
     mentions: dict[str, str] = field(default_factory=dict)  # kind key -> mention text
-    kinds: set[str] = field(default_factory=lambda: set(KIND_CHOICES))  # main: everything
+    kinds: set[str] = field(default_factory=lambda: set(MAIN_KINDS))  # main: all but DEST_ONLY_KINDS
     enabled: bool = True
 
     def wants(self, kind: str) -> bool:

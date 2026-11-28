@@ -20,6 +20,9 @@ HEADLINES = {
     "thumb_live": "🖼️ サムネイルが変更されました",
     "thumb_video": "🖼️ サムネイルが変更されました",
     "thumb_short": "🖼️ サムネイルが変更されました",
+    # This channel's message in a live chat registered with `chat` (e.g. the free chat).
+    "chat": "💬 チャット欄に書き込みがありました",
+    "chat_pinned": "📌 チャット欄のメッセージが固定されました",
 }
 LABELS = {
     "video": "動画", "short": "ショート", "premiere": "プレミア公開",
@@ -37,12 +40,17 @@ GROUPS = {
     "live_upcoming": "live", "live_now": "live", "live_archive": "live",
     "post": "post", "member_post": "post", "collab_live": "live",
     "thumb_live": "live", "thumb_video": "video", "thumb_short": "short",
+    "chat": "live", "chat_pinned": "live",
 }
 # Notification kinds a destination takes or leaves on their own (destinations.KIND_CHOICES);
 # every other kind goes by its GROUPS entry.
 DEST_KINDS = {"member_post": "member_post", "collab_live": "collab",
-              "thumb_live": "thumbnail", "thumb_video": "thumbnail", "thumb_short": "thumbnail"}
+              "thumb_live": "thumbnail", "thumb_video": "thumbnail", "thumb_short": "thumbnail",
+              "chat": "chat", "chat_pinned": "chat"}
 THUMB_COLOR = 0xF1C40F
+CHAT_COLOR = 0x9B59B6
+CHAT_KIND_LABELS = {"chat": "チャット", "superchat": "スーパーチャット", "sticker": "スーパーステッカー",
+                    "membership": "メンバーシップ"}
 
 
 def _cut(text: str, limit: int) -> str:
@@ -169,6 +177,36 @@ def thumb_payload(kind: str, title: str, url: str, label: str, meta: ChannelMeta
         embed["author"] = author
     embeds = [embed, {"url": url, "image": {"url": after}}] if before else [embed]
     return {"content": _content(kind, None), "embeds": embeds, "allowed_mentions": _allowed_mentions(None)}
+
+
+def chat_payload(entry: dict, url: str, stream_title: str | None, meta: ChannelMeta | None,
+                 channel_id: str | None) -> dict:
+    """A message kept from a live chat (a chat_log entry, see chat.py). The text goes in the
+    embed only, so whatever it says can never ping anyone. `url` is the stream with a marker of
+    this message (the duplicate check goes by link)."""
+    pinned = bool(entry.get("pinned"))
+    kind = "chat_pinned" if pinned else "chat"
+    text = str(entry.get("text") or "").strip()
+    footer = "YouTube・チャット欄"
+    if entry.get("kind") in CHAT_KIND_LABELS and entry.get("kind") != "chat":
+        footer += "・" + CHAT_KIND_LABELS[entry["kind"]]  # e.g. a super chat
+    embed: dict = {
+        "title": _cut(stream_title or "ライブ配信", 256),
+        "url": url,
+        "color": CHAT_COLOR,
+        "description": _cut(text, 4000) if text else "（本文なし）",
+        "footer": {"text": footer + ("・固定" if pinned else "")},
+    }
+    author = {"name": _cut(str(entry.get("author") or "?"), 256)}
+    if channel_id and entry.get("author_id") == channel_id and meta:
+        if meta.url:
+            author["url"] = meta.url
+        if meta.avatar_url:
+            author["icon_url"] = meta.avatar_url
+    embed["author"] = author
+    if entry.get("at"):
+        embed["timestamp"] = str(entry["at"])
+    return {"content": _content(kind, None), "embeds": [embed], "allowed_mentions": _allowed_mentions(None)}
 
 
 def apply_mention(payload: dict, mention: str | None) -> dict:

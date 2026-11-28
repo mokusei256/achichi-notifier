@@ -26,7 +26,7 @@ PENDING_TTL_HOURS = 72
 BACKLOG_PREFIX = "backlog@"  # pending entries recorded at the members-only comparison baseline
 KNOWN_KEYS = {"version", "videos", "posts", "seeded", "runners", "alerts", "pending",
               "destinations", "destinations_updated", "undelivered", "muted", "live",
-              "thumbs", "thumbs_listed", "thumbs_listed_ok"}
+              "thumbs", "thumbs_listed", "thumbs_listed_ok", "chats", "chat_log"}
 UNDELIVERED_KEEP_HOURS = 24
 LOST_REPORT_KEEP_DAYS = 7  # an unreported lost notification waits this long for the #管理 alert
 UNHANDLED_KEEP_DAYS = 30  # an undelivered entry no run has handled yet (bot stopped meanwhile)
@@ -36,6 +36,8 @@ LIVE_KEEP_DAYS = 30  # stream start tracking entries (see Notifier.check_live_st
 LIVE_MAX_ENTRIES = 300
 THUMB_KEEP_DAYS = 30  # thumbnail tracking of a video no listing has shown since (see thumbnails.py)
 THUMB_MAX_ENTRIES = 3000
+CHAT_KEEP_DAYS = 30  # a chat no longer read (removed with `chat --remove`, or its stream ended)
+CHAT_LOG_MAX_ENTRIES = 1000  # messages kept from watched chats (see chat.py), newest first
 
 
 def now_iso() -> str:
@@ -64,6 +66,15 @@ def _min_iso(a: str | None, b: str | None) -> str | None:
     return b if _max_iso(a, b) == a and a != b else a
 
 
+def _merge_notice(a: str | None, b: str | None) -> str | None:
+    """chat_log "notice": a time (announced, or given up) wins over "due" (still to be sent),
+    which wins over none (kept without announcing, e.g. at registration): never sent twice."""
+    stamps = [v for v in (a, b) if v and v != "due"]
+    if stamps:
+        return _min_iso(*stamps) if len(stamps) == 2 else stamps[0]
+    return "due" if "due" in (a, b) else None
+
+
 def as_int(value) -> int:
     """A stored integer (e.g. a thumbnail version); 0 when missing or unreadable."""
     if isinstance(value, bool):
@@ -89,6 +100,16 @@ def bump_reg(entry: dict) -> str:
     (next_reg, two steps or more) still wins over the bot's change."""
     previous = parse_time(entry.get("reg")) or datetime(2000, 1, 1, tzinfo=timezone.utc)
     return (previous + timedelta(microseconds=1)).isoformat()
+
+
+def _chat_wins(theirs: dict, mine: dict) -> bool:
+    """A newer `chat` registration (or removal) wins; between copies of one registration the
+    settled one (removed, ended) wins."""
+    reg_theirs = parse_time(theirs.get("reg")) or datetime.min.replace(tzinfo=timezone.utc)
+    reg_mine = parse_time(mine.get("reg")) or datetime.min.replace(tzinfo=timezone.utc)
+    if reg_theirs != reg_mine:
+        return reg_theirs > reg_mine
+    return bool(theirs.get("done")) and not mine.get("done")
 
 
 def _live_rank(entry: dict) -> int:
@@ -142,6 +163,13 @@ class State:
     thumbs: dict[str, dict] = field(default_factory=dict)
     thumbs_listed: str | None = None  # when it is next due (a failed listing moves it an hour on)
     thumbs_listed_ok: str | None = None  # when it last worked
+    # Live chats read every full run (see chat.py; registered with `chat <url>`): video_id ->
+    # {title, channel, own (this channel's stream), reg, done (None while read, "removed",
+    # "ended"), at, checked, ok, upto (the newest item seen), fails, problem, gaps, gap}.
+    chats: dict[str, dict] = field(default_factory=dict)
+    # What was kept from them (this channel's own messages, and what it pinned):
+    # "video_id/message_id" -> {video, id, kind, author, author_id, text, at, seen, pinned}.
+    chat_log: dict[str, dict] = field(default_factory=dict)
     # Unknown top-level keys written by a newer version are carried through untouched,
     # so an older copy of the bot (e.g. on the Mac) never erases them.
     extra: dict = field(default_factory=dict)
@@ -168,6 +196,8 @@ class State:
             thumbs={k: dict(v) for k, v in (data.get("thumbs") or {}).items() if isinstance(v, dict)},
             thumbs_listed=data.get("thumbs_listed"),
             thumbs_listed_ok=data.get("thumbs_listed_ok"),
+            chats={k: dict(v) for k, v in (data.get("chats") or {}).items() if isinstance(v, dict)},
+            chat_log={k: dict(v) for k, v in (data.get("chat_log") or {}).items() if isinstance(v, dict)},
             extra={k: v for k, v in data.items() if k not in KNOWN_KEYS},
         )
 
@@ -189,6 +219,8 @@ class State:
             "thumbs": self.thumbs,
             "thumbs_listed": self.thumbs_listed,
             "thumbs_listed_ok": self.thumbs_listed_ok,
+            "chats": self.chats,
+            "chat_log": self.chat_log,
         }
 
     def merge_from(self, other: State) -> None:
@@ -256,6 +288,28 @@ class State:
             self.thumbs[key] = merged
         self.thumbs_listed = _max_iso(self.thumbs_listed, other.thumbs_listed)
         self.thumbs_listed_ok = _max_iso(self.thumbs_listed_ok, other.thumbs_listed_ok)
+        for key, theirs in other.chats.items():
+            mine = self.chats.get(key)
+            if mine is None:
+                self.chats[key] = dict(theirs)
+                continue
+            keep, drop = (dict(theirs), mine) if _chat_wins(theirs, mine) else (dict(mine), theirs)
+            for stamp in ("checked", "ok", "upto"):  # the newest look counts, whichever copy wins
+                if value := _max_iso(keep.get(stamp), drop.get(stamp)):
+                    keep[stamp] = value
+            self.chats[key] = keep
+        for key, theirs in other.chat_log.items():
+            mine = self.chat_log.get(key)
+            if mine is None:
+                self.chat_log[key] = dict(theirs)
+                continue
+            for stamp in ("seen", "pinned"):  # the first time either side kept / saw it pinned
+                if value := _min_iso(mine.get(stamp), theirs.get(stamp)):
+                    mine[stamp] = value
+            if notice := _merge_notice(mine.get("notice"), theirs.get("notice")):
+                mine["notice"] = notice
+            if theirs.get("unsent") and not mine.get("unsent"):
+                mine["unsent"] = theirs["unsent"]
         # A pending post that either side has since announced or seen publicly is settled.
         for key in [k for k in self.pending if k in self.posts]:
             del self.pending[key]
@@ -297,6 +351,17 @@ class State:
                          and ((t := parse_time(v.get("listed"))) is None or t.timestamp() >= thumb_cutoff)),
                         key=lambda kv: str(kv[1].get("listed") or ""), reverse=True)
         self.thumbs = dict(thumbs[:THUMB_MAX_ENTRIES])
+        chat_cutoff = now_ts - CHAT_KEEP_DAYS * 86400
+        self.chats = {k: v for k, v in self.chats.items() if isinstance(v, dict) and (
+            not v.get("done") or (t := parse_time(v.get("at"))) is None or t.timestamp() >= chat_cutoff)}
+        # A message a chat still read shows pinned is kept whatever its age: dropped, the next read
+        # would keep it again as new (and so on every run).
+        showing = {f"{video}/{mid}" for video, c in self.chats.items() if isinstance(c, dict) and not c.get("done")
+                   for mid in (c.get("pinned_now") or []) if isinstance(mid, str)}
+        log_entries = sorted(((k, v) for k, v in self.chat_log.items() if isinstance(v, dict)),
+                             key=lambda kv: (kv[0] in showing, str(kv[1].get("at") or kv[1].get("seen") or "")),
+                             reverse=True)
+        self.chat_log = dict(log_entries[:CHAT_LOG_MAX_ENTRIES])
         cutoff = datetime.now(timezone.utc).timestamp() - PENDING_TTL_HOURS * 3600
         self.pending = {k: v for k, v in self.pending.items()
                         if (t := parse_time(v.removeprefix(BACKLOG_PREFIX))) is None

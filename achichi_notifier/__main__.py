@@ -6,6 +6,7 @@
     python -m achichi_notifier stop | resume | status
     python -m achichi_notifier delete --since 1h [--yes]
     python -m achichi_notifier watch <url> | --list | --remove <url>
+    python -m achichi_notifier chat <url> | --list | --log [--limit N] | --remove <url>
 """
 
 from __future__ import annotations
@@ -293,6 +294,15 @@ def main(argv: list[str] | None = None) -> int:
     p_watch.add_argument("--list", action="store_true", help="show the registered streams")
     p_watch.add_argument("--remove", metavar="URL_OR_ID", help="stop watching this stream")
 
+    p_chat = sub.add_parser("chat", help="keep this channel's messages (and what it pins) from a stream's "
+                                          "live chat, e.g. the free chat; new ones are sent only to the "
+                                          "destinations whose --kinds include chat (never main)")
+    p_chat.add_argument("url", nargs="?", help="the stream's URL or video id (with --log: only its chat)")
+    p_chat.add_argument("--list", action="store_true", help="show the registered chats")
+    p_chat.add_argument("--log", action="store_true", help="show the kept messages")
+    p_chat.add_argument("--limit", type=int, default=20, help="with --log: the newest N (0 = all; default 20)")
+    p_chat.add_argument("--remove", metavar="URL_OR_ID", help="stop reading this chat")
+
     from . import destinations as dests
 
     p_dest = sub.add_parser("dest", help="manage notification destinations (other Discord servers)")
@@ -304,7 +314,9 @@ def main(argv: list[str] | None = None) -> int:
     for group in ("video", "short", "live", "post"):
         d_add.add_argument(f"--{group}-channel", help=f"separate channel id for {group} notifications")
     d_add.add_argument("--kinds", help=f"comma list of {','.join(dests.KIND_CHOICES)} "
-                       f"(default for a new destination: all but {','.join(dests.OPT_IN_KINDS)})")
+                       f"(default for a new destination: all but "
+                       f"{','.join(dests.OPT_IN_KINDS + dests.DEST_ONLY_KINDS)}; "
+                       f"{','.join(dests.DEST_ONLY_KINDS)} never goes to main)")
     for key in dests.KIND_CHOICES:
         d_add.add_argument(f"--mention-{key.replace('_', '-')}", dest=f"mention_{key}",
                            help=f"mention for {key}, e.g. '<@&ROLE_ID>' or @everyone")
@@ -365,6 +377,15 @@ def main(argv: list[str] | None = None) -> int:
             if args.list or not args.url:
                 return watch_cli.cmd_list(cfg)
             return watch_cli.cmd_add(cfg, args.url)
+        if args.command == "chat":
+            from . import chat_cli
+            if args.remove:
+                return chat_cli.cmd_remove(cfg, args.remove)
+            if args.log:
+                return chat_cli.cmd_log(cfg, args.limit, args.url)
+            if args.list or not args.url:
+                return chat_cli.cmd_list(cfg)
+            return chat_cli.cmd_add(cfg, args.url)
         if args.command in ("stop", "resume", "status", "delete"):
             from . import control_cli
             if args.command == "stop":

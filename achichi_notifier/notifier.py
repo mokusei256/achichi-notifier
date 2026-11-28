@@ -12,6 +12,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 
+from . import chat as chat_watch
 from . import control
 from . import destinations as dests
 from . import render
@@ -57,8 +58,9 @@ START_HEADLINE = render.HEADLINES["live_now"]
 @dataclass
 class Notification:
     kind: str  # key of render.HEADLINES
-    item_type: str  # "video" | "post" | "live_start" (a slot announced earlier went on air) | "thumbnail"
-    item_id: str  # for a thumbnail: "<video id>@<its new version>"
+    # "video" | "post" | "live_start" (a slot announced earlier went on air) | "thumbnail" | "chat"
+    item_type: str
+    item_id: str  # for a thumbnail: "<video id>@<its new version>"; for chat: its chat_log key
     sort_key: datetime
     payload: dict
     files: list = field(default_factory=list)  # (name, bytes) uploaded with the payload
@@ -88,6 +90,7 @@ class CollectResult:
     member_detail: str | None = None
     cookie_source: str | None = None  # firefox | file | env
     thumb_problem: str | None = None  # thumbnail checks need a look (see _thumb_alert)
+    chat_kept: list = field(default_factory=list)  # chat messages kept this run (chat.py)
     queued: set = field(default_factory=set)
 
     def queue(self, note: Notification) -> None:
@@ -214,6 +217,11 @@ def _mark_handled(state: State, note: Notification) -> None:
     recorded as announced, so a notice that reached nobody is tried again next run."""
     if note.item_type == "live_start":
         _settle_live(state, note.item_id, "started")
+        return
+    if note.item_type == "chat":
+        entry = state.chat_log.get(note.item_id)
+        if entry is not None:  # never announced again (State.merge_from keeps the time)
+            entry["notice"] = now_iso()
         return
     if note.item_type == "thumbnail":
         video_id, _, version = note.item_id.partition("@")
@@ -554,6 +562,31 @@ class Notifier:
                 retry_payload=notice.retry_payload,
             ))
 
+    def check_chats(self, state: State, result: CollectResult) -> None:
+        """This channel's messages in the watched live chats (see chat.py). What a run keeps is
+        announced to the destinations that take "chat" (never main); one that reached no
+        destination stays due for the next run. Whatever goes wrong is logged and the run goes on."""
+        if chat_watch.active(state):
+            watch = chat_watch.ChatWatch(self.yt, self.now, self.cfg.youtube_channel_id, announce=True)
+            try:
+                result.chat_kept = watch.run(state)
+            except Exception:  # noqa: BLE001
+                log.exception("chat check failed")
+        try:
+            for key, entry in chat_watch.due_notices(state, self.now, self.max_age):
+                video_id = str(entry.get("video") or key.partition("/")[0])
+                stream = state.chats.get(video_id) or {}
+                at = parse_time(entry.get("at"))
+                result.queue(Notification(
+                    kind="chat_pinned" if entry.get("pinned") else "chat", item_type="chat", item_id=key,
+                    sort_key=at if at is not None and at.tzinfo is not None else self.now,
+                    payload=render.chat_payload(
+                        entry, chat_watch.chat_url(video_id, str(entry.get("id") or key)),
+                        stream.get("title"), result.meta, self.cfg.youtube_channel_id),
+                ))
+        except Exception:  # noqa: BLE001
+            log.exception("could not queue the chat notices")
+
     # ------------------------------------------------------------------ posts
 
     def _post_age_ok(self, post: Post) -> bool:
@@ -702,6 +735,7 @@ class Notifier:
         if mode == "full":
             self.check_videos(state, result)
             self.check_posts(state, result, include_public=True)
+            self.check_chats(state, result)
             self.check_thumbnails(state, result)
         elif mode == "members":
             self.check_posts(state, result, include_public=False)
@@ -1067,6 +1101,27 @@ def _destination_alert(cfg: Config, discord: DiscordClient | None, state: State,
             log.warning("could not send the destination alert: %s", exc)
 
 
+def _hold_back_chats(state: State, targets_all, why: str) -> int:
+    """While stopped, every chat message still due is held back too, not only the ones queued
+    this run (at most chat.CHAT_NOTICES_PER_RUN): none is sent after `resume`."""
+    wanted = any(dest.wants("chat") for dest in targets_all)
+    held = 0
+    for key, entry in state.chat_log.items():
+        if not isinstance(entry, dict) or entry.get("notice") != chat_watch.DUE:
+            continue
+        entry["notice"] = now_iso()
+        if not wanted:
+            continue  # it would have gone nowhere anyway
+        held += 1
+        video_id = str(entry.get("video") or key.partition("/")[0])
+        state.muted[chat_watch.chat_url(video_id, str(entry.get("id") or key))] = {
+            "kind": "chat_pinned" if entry.get("pinned") else "chat",
+            "title": str((state.chats.get(video_id) or {}).get("title") or "")[:120], "at": now_iso(), "why": why,
+        }
+        log.warning("stopped: did not send the chat notification %s", key)
+    return held
+
+
 class _RecentlyPosted:
     """Last-line guard against duplicates (e.g. two runners racing on the shared state):
     skip a notification whose link already appears in the channel's latest messages
@@ -1245,6 +1300,8 @@ def run(cfg: Config, role: str = "primary", dry_run: bool = False) -> int:
             log.info("%s %s %s -> %d destination(s)", "would notify" if dry_run else "notified",
                      "live start" if note.item_type == "live_start" else note.kind, note.item_id,
                      sent_or_present)
+    if stopped:
+        muted_total += _hold_back_chats(state, targets_all, stopped)
     if failed_destinations and not dry_run:
         _destination_alert(cfg, sender, state, failed_destinations)
     if not dry_run:
