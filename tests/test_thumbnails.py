@@ -76,8 +76,9 @@ def _later(tmp_path, minutes):
     def back(value):
         return (datetime.fromisoformat(value) - timedelta(minutes=minutes)).isoformat() if value else value
     for entry in state["thumbs"].values():
-        for key in ("since", "listed", "checked", "found"):
-            entry[key] = back(entry.get(key))
+        for key in ("since", "listed", "checked", "found", "mass"):
+            if entry.get(key):
+                entry[key] = back(entry[key])
     state["thumbs_listed"] = back(state.get("thumbs_listed"))
     state["thumbs_listed_ok"] = back(state.get("thumbs_listed_ok"))
     _write_state(tmp_path, state)
@@ -155,22 +156,125 @@ def test_thumbnail_notices_go_only_to_destinations_taking_them(wired, tmp_path):
     assert len(_notices("1")) == 1 and len(_notices("700")) == 1 and _notices("500") == []
 
 
+def _ids(notices):
+    return sorted(p["embeds"][0]["url"][32:43] for p, _ in notices)
+
+
 def test_checks_follow_how_likely_a_change_is(wired, tmp_path):
+    _seeded_a_day_ago(tmp_path)
     FakeYouTube.videos = [_ref("slot0000001", "streams", "upcoming"), _ref("live0000001", "streams", "live"),
-                          *FakeYouTube.videos]
+                          _ref("new00000001", "videos"), *FakeYouTube.videos]
     _run(wired)  # the new ones start being tracked
-    _change("slot0000001")
-    _change("live0000001")
+    for video_id in ("slot0000001", "live0000001", "new00000001", "arch0000001", "vid00000001"):
+        _change(video_id)
+    _later(tmp_path, 5)
+    _run(wired)  # every run: an open slot, a stream on air, a video first seen in the last two days
+    assert _ids(_notices()) == ["live0000001", "new00000001", "slot0000001"]
+    _later(tmp_path, 31)
+    _run(wired)  # the rest of the first page (there when the bot learnt the channel): every half hour
+    assert _ids(_notices()) == ["arch0000001", "live0000001", "new00000001", "slot0000001", "vid00000001"]
+
+
+def test_each_change_of_a_thumbnail_that_just_changed_gets_its_own_notice(wired, tmp_path):
+    _later(tmp_path, 31)
+    first = _change("arch0000001")
+    _run(wired)  # found by the half-hourly look
+    second = _change("arch0000001", seconds=60)
+    _later(tmp_path, 5)
+    _run(wired)  # changed a moment ago: looked at every run now, so this change is not folded in
+    notes = _notices()
+    assert [p["embeds"][0]["url"][-8:] for p, _ in notes] == [f"{first:x}"[-8:], f"{second:x}"[-8:]]
+    assert notes[1][1][0] == ("before.jpg", f"jpeg arch0000001 {first}".encode())
+    _later(tmp_path, 48 * 60 + 1)
+    _run(wired)  # two quiet days later: back to the half-hourly look
+    _change("arch0000001", seconds=120)
+    _later(tmp_path, 5)
+    _run(wired)
+    assert len(_notices()) == 2
+
+
+def test_a_stream_on_air_is_looked_at_every_run_however_long_ago_it_began(wired, tmp_path):
+    _later(tmp_path, 31)
+    _run(wired)  # every one looked at once: the next look is due in half an hour
+    state = _state(tmp_path)  # on air for three days already (its start was announced then)
+    state.setdefault("live", {})["arch0000001"] = {
+        "done": "started", "scheduled": None,
+        "at": (datetime.now(timezone.utc) - timedelta(days=3)).isoformat()}
+    _write_state(tmp_path, state)
+    FakeYouTube.videos[0] = _ref("arch0000001", "streams", "live")
     _change("arch0000001")
     _later(tmp_path, 5)
-    _run(wired)  # next run: only the open slot is looked at again so soon
-    assert [p["embeds"][0]["url"][32:43] for p, _ in _notices()] == ["slot0000001"]
-    _later(tmp_path, 31)
-    _run(wired)  # listed: every half hour; on air: not until it is over
-    assert sorted(p["embeds"][0]["url"][32:43] for p, _ in _notices()) == ["arch0000001", "slot0000001"]
-    FakeYouTube.videos[1] = _ref("live0000001", "streams")
     _run(wired)
-    assert len(_notices()) == 3
+    assert _ids(_notices()) == ["arch0000001"]
+
+
+def test_what_is_likely_to_change_is_looked_at_first_when_there_is_more_to_look_at(wired, tmp_path, monkeypatch):
+    monkeypatch.setattr(thumbnails, "CHECKS_PER_RUN", 1)
+    FakeYouTube.videos = [*FakeYouTube.videos, _ref("slot0000001", "streams", "upcoming")]
+    _run(wired)  # the slot starts being tracked; the others were looked at longer ago
+    _change("slot0000001")
+    _change("arch0000001")
+    _later(tmp_path, 31)
+    _run(wired)  # both due, one look: the open slot first
+    assert _ids(_notices()) == ["slot0000001"]
+
+
+def _seeded_a_day_ago(tmp_path, days=1):
+    state = _state(tmp_path)  # the bot learnt the channel (and the videos there then) back then
+    then = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    state["seeded"]["videos"] = then
+    state["videos"] = {k: then for k in state["videos"]}
+    _write_state(tmp_path, state)
+
+
+def test_a_video_first_seen_more_than_two_days_ago_is_back_to_the_half_hourly_look(wired, tmp_path):
+    _seeded_a_day_ago(tmp_path, days=10)
+    FakeYouTube.videos = [_ref("new00000001", "videos"), *FakeYouTube.videos]
+    _run(wired)  # first seen after the seeding: tracking starts
+    state = _state(tmp_path)  # ...49 hours ago (_later does not move state.videos)
+    state["videos"]["new00000001"] = (datetime.now(timezone.utc) - timedelta(hours=49)).isoformat()
+    _write_state(tmp_path, state)
+    _change("new00000001")
+    _later(tmp_path, 5)
+    _run(wired)
+    assert _notices() == []  # no longer every run
+    _later(tmp_path, 31)
+    _run(wired)
+    assert _ids(_notices()) == ["new00000001"]  # the half-hourly look of a first-page item
+
+
+def test_more_likely_changes_than_looks_never_keep_the_rest_from_being_looked_at(wired, tmp_path, monkeypatch):
+    monkeypatch.setattr(thumbnails, "CHECKS_PER_RUN", 2)
+    _seeded_a_day_ago(tmp_path)
+    FakeYouTube.videos = [*(_ref(f"new{i:08d}", "videos") for i in range(3)), *FakeYouTube.videos]
+    for _ in range(3):
+        _run(wired)  # tracking starts; 3 new videos to look at every run, 2 looks per run
+    _change("arch0000001")
+    for _ in range(10):
+        _later(tmp_path, 5)
+        _run(wired)
+    assert _ids(_notices()) == ["arch0000001"]
+
+
+def test_a_stream_is_looked_at_every_run_for_two_days_after_it_began(wired, tmp_path):
+    def began(hours):
+        state = _state(tmp_path)
+        state.setdefault("live", {})["arch0000001"] = {
+            "done": "started", "scheduled": None,
+            "at": (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()}
+        _write_state(tmp_path, state)
+
+    _later(tmp_path, 31)
+    _run(wired)  # every one looked at once: the next look is due in half an hour
+    began(49)
+    _change("arch0000001")
+    _later(tmp_path, 5)
+    _run(wired)
+    assert _notices() == []
+    began(47)
+    _later(tmp_path, 5)
+    _run(wired)
+    assert _ids(_notices()) == ["arch0000001"]
 
 
 def test_older_videos_from_the_full_listing_are_tracked_and_checked_every_two_hours(wired, tmp_path, monkeypatch):
@@ -301,6 +405,22 @@ def test_a_burst_of_changes_is_taken_over_without_notices_and_reported(wired, tm
     assert all(e["v"] == e["seen"] for e in _state(tmp_path)["thumbs"].values())
 
 
+def test_a_burst_taken_over_never_takes_the_looks_from_a_real_change(wired, tmp_path, monkeypatch):
+    FakeYouTube.videos = [*FakeYouTube.videos, *(_ref(f"many{i:07d}", "streams") for i in range(12))]
+    _run(wired)
+    _run(wired)
+    _later(tmp_path, 31)
+    for i in range(12):
+        _change(f"many{i:07d}")
+    _run(wired)  # found in one go: taken over
+    assert _notices() == []
+    monkeypatch.setattr(thumbnails, "CHECKS_PER_RUN", 12)  # fewer looks than what is due next
+    _change("arch0000001")
+    _later(tmp_path, 181)  # past the burst's 3 hours (a change within them is taken over too)
+    _run(wired)  # YouTube's redo is not "likely to change again": the real change gets a look in time
+    assert _ids(_notices()) == ["arch0000001"]
+
+
 def test_a_notice_that_reached_nobody_is_sent_next_run(wired, tmp_path):
     _later(tmp_path, 31)
     _change("arch0000001")
@@ -380,6 +500,16 @@ def test_versions_only_grow_on_merge_so_a_notice_is_never_sent_twice():
     theirs = State(thumbs={"a": dict(stale)})
     theirs.merge_from(State(thumbs={"a": dict(sent)}))
     assert theirs.thumbs["a"]["v"] == 20
+
+
+def test_a_burst_taken_over_on_either_side_stays_marked_on_merge():
+    found = "2026-11-30T12:00:00+00:00"
+    taken_over = {"v": 20, "seen": 20, "found": found, "mass": found, "listed": "2026-11-30T11:00:00+00:00"}
+    other = {"v": 10, "seen": 20, "found": found, "listed": "2026-11-30T12:30:00+00:00"}  # newer listing
+    for a, b in ((taken_over, other), (other, taken_over)):
+        mine = State(thumbs={"x": dict(a)})
+        mine.merge_from(State(thumbs={"x": dict(b)}))
+        assert mine.thumbs["x"]["mass"] == mine.thumbs["x"]["found"] == found
 
 
 def test_the_thumbnail_checker_never_stops_the_other_notifications(wired, tmp_path, monkeypatch):

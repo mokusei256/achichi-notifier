@@ -281,7 +281,7 @@ class State:
             merged = dict(theirs) if newer else dict(mine)
             merged["v"] = max(as_int(mine.get("v")), as_int(theirs.get("v")))
             merged["seen"] = max(as_int(mine.get("seen")), as_int(theirs.get("seen")), merged["v"])
-            for stamp in ("since", "listed", "checked", "found"):
+            for stamp in ("since", "listed", "checked", "found", "mass"):
                 value = (_min_iso if stamp == "since" else _max_iso)(mine.get(stamp), theirs.get(stamp))
                 if value:
                     merged[stamp] = value

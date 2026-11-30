@@ -12,7 +12,8 @@ Shared state (State.thumbs): video_id -> {
     since: when tracking began (missing while a listed video waits for its first look, see
        _baselines; a newer version made before that is taken over silently),
     tried: when its first look last failed,
-    found: when seen last grew, tab, title, listed: last time a listing showed it, checked}.
+    found: when seen last grew, mass: the "found" of a change taken over as YouTube redoing many
+    thumbnails, tab, title, listed: last time a listing showed it, checked}.
 Local, per runner (cfg.thumb_dir): the images of versions v and seen, for the "before" side of a
 notice (a runner without it sends the new image alone).
 """
@@ -35,7 +36,11 @@ log = logging.getLogger(__name__)
 
 CHECKS_PER_RUN = 25  # small HEAD requests
 BASELINES_PER_RUN = 10  # first downloads (100-300 KB each): about 100 videos take 10 runs
-RECHECK_UPCOMING = timedelta(minutes=5)  # a slot not on air yet: every run
+# Every run for what is likely to change again soon (see ThumbnailWatch._active), so that each
+# change gets its own notice: changes made between two looks show only as the last one (YouTube
+# serves the current image alone, an older version cannot be fetched afterwards).
+RECHECK_ACTIVE = timedelta(minutes=5)
+ACTIVE_FOR = timedelta(hours=48)
 RECHECK_LISTED = timedelta(minutes=30)  # on the first page of a tab this run
 RECHECK_OTHER = timedelta(hours=2)  # older videos, known from the full listing
 FULL_LISTING_EVERY = timedelta(hours=24)
@@ -62,6 +67,16 @@ class Notice:
     payload: dict  # with attachment:// images (files)
     retry_payload: dict  # links only: per-destination retries carry no files
     files: list[tuple[str, bytes]] = field(default_factory=list)
+
+
+def _utc(t: datetime | None) -> datetime | None:
+    return t.replace(tzinfo=timezone.utc) if t is not None and t.tzinfo is None else t
+
+
+def _after(value, moment: datetime) -> bool:
+    """A stored time (ISO text) later than `moment`."""
+    t = _utc(parse_time(value)) if isinstance(value, str) else None
+    return t is not None and t > moment
 
 
 def _tracked(entry: dict) -> bool:
@@ -226,14 +241,17 @@ class ThumbnailWatch:
                     or not listed or self.now - listed > LISTED_RECENTLY):
                 continue
             hint = page[video_id][1].live_hint if video_id in page else None
-            if hint == "live":
-                continue  # on air: looked at again once it is over
-            interval = (RECHECK_UPCOMING if hint == "upcoming"
+            active = self._active(state, video_id, entry, hint)
+            interval = (RECHECK_ACTIVE if active
                         else RECHECK_LISTED if video_id in page else RECHECK_OTHER)
-            checked = parse_time(entry.get("checked"))
+            checked = _utc(parse_time(entry.get("checked")))
             if checked and self.now - checked < interval - RUN_SLACK:
                 continue
-            due.append((hint != "upcoming", str(entry.get("checked") or ""), video_id))
+            # Most overdue first, what is likely to change first among equals: more looks for
+            # what is likely to change, yet never all of them (more than CHECKS_PER_RUN due
+            # every run would otherwise keep the rest from ever being looked at).
+            due_at = checked + interval if checked else datetime.min.replace(tzinfo=timezone.utc)
+            due.append((due_at, not active, video_id))
         due.sort()
         unchanged = None
         failures = answered = 0
@@ -278,6 +296,24 @@ class ThumbnailWatch:
             except YouTubeError as exc:
                 self._report(f"サムネイルの確認方法が使えなくなった可能性があります（{exc}）")
 
+    def _active(self, state: State, video_id: str, entry: dict, hint: str | None) -> bool:
+        """Likely to change again soon (checked every run): a slot not on air yet or a stream on
+        air (its version stays put while it runs), a stream begun, a video first seen or a
+        thumbnail changed in the last ACTIVE_FOR. What was already there when the bot first
+        learnt the channel does not count as first seen."""
+        if hint in ("upcoming", "live"):
+            return True
+        recent = self.now - ACTIVE_FOR
+        found = entry.get("found")
+        if _after(found, recent) and found != entry.get("mass"):  # not one of YouTube's redo
+            return True
+        live = state.live.get(video_id) or {}
+        if live.get("done") == "started" and _after(live.get("at"), recent):
+            return True
+        first = state.videos.get(video_id)
+        seeded = _utc(parse_time(state.seeded.get("videos")))
+        return _after(first, recent) and (seeded is None or _after(first, seeded + RUN_SLACK))
+
     def _notices(self, state: State, page: dict, meta: ChannelMeta | None,
                  excluded: Callable[[str], bool]) -> list[Notice]:
         due = [(vid, e) for vid, e in state.thumbs.items()
@@ -285,6 +321,9 @@ class ThumbnailWatch:
         recent = sum(1 for e in state.thumbs.values()
                      if (t := parse_time(e.get("found"))) and self.now - t < MASS_WINDOW)
         mass = recent >= MASS_COUNT
+        if mass:  # taken over below: such a change does not make a thumbnail "active" (_active)
+            for _, entry in due:
+                entry["mass"] = entry.get("found")
         if mass and due:
             log.warning("thumbnails: %d changes within %s; taken over without notices", recent, MASS_WINDOW)
             self._report(f"{MASS_WINDOW.seconds // 3600} 時間で {recent} 本のサムネイルが変わったため、"
