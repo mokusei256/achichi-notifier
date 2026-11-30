@@ -115,6 +115,8 @@ class ThumbnailWatch:
         self.deadline = time.monotonic() + TIME_BUDGET
         self.stopped = False  # out of time, or i.ytimg.com unreachable: the rest waits
         self.problems: list[str] = []
+        # video_id -> (tab, ref) of what the channel tabs listed this run (titles.py reads it).
+        self.listing: dict[str, tuple[str, VideoRef]] = {}
 
     @property
     def problem(self) -> str | None:
@@ -142,10 +144,12 @@ class ThumbnailWatch:
     def run(self, state: State, refs: list[VideoRef], meta: ChannelMeta | None,
             excluded: Callable[[str], bool]) -> list[Notice]:
         page = {ref.video_id: (tab, ref) for ref in refs if (tab := tab_of(ref))}
+        self.listing = dict(page)
         for video_id, (tab, ref) in page.items():
             self._listed(state, video_id, tab, ref)
         for video_id, (tab, ref) in self._full_listing(state).items():
             self._listed(state, video_id, tab, ref)
+            self.listing.setdefault(video_id, (tab, ref))
         self._listing_health(state)
         new = self._baselines(state, page)
         self._probe(state, page, new)
@@ -157,8 +161,8 @@ class ThumbnailWatch:
     def _listed(self, state: State, video_id: str, tab: str, ref: VideoRef) -> None:
         entry = state.thumbs.setdefault(video_id, {})  # new: waits for its first look
         entry.update(listed=self.stamp, tab=tab)
-        if ref.title:
-            entry["title"] = ref.title[:120]
+        if title := ref.listed_title or ref.title:  # the tab's copy first: RSS can lag behind
+            entry["title"] = title[:120]
 
     def _full_listing(self, state: State) -> dict[str, tuple[str, VideoRef]]:
         """Every video of every tab, once a day (the first pages are read every run anyway)."""

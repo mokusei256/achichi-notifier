@@ -26,7 +26,7 @@ PENDING_TTL_HOURS = 72
 BACKLOG_PREFIX = "backlog@"  # pending entries recorded at the members-only comparison baseline
 KNOWN_KEYS = {"version", "videos", "posts", "seeded", "runners", "alerts", "pending",
               "destinations", "destinations_updated", "undelivered", "muted", "live",
-              "thumbs", "thumbs_listed", "thumbs_listed_ok", "chats", "chat_log"}
+              "thumbs", "thumbs_listed", "thumbs_listed_ok", "titles", "chats", "chat_log"}
 UNDELIVERED_KEEP_HOURS = 24
 LOST_REPORT_KEEP_DAYS = 7  # an unreported lost notification waits this long for the #管理 alert
 UNHANDLED_KEEP_DAYS = 30  # an undelivered entry no run has handled yet (bot stopped meanwhile)
@@ -163,6 +163,9 @@ class State:
     thumbs: dict[str, dict] = field(default_factory=dict)
     thumbs_listed: str | None = None  # when it is next due (a failed listing moves it an hour on)
     thumbs_listed_ok: str | None = None  # when it last worked
+    # Titles of this channel's videos (see titles.py): video_id -> {name: the title announced
+    # last, listed_as, rename: a confirmed new title due for a notice, found, looked, at}.
+    titles: dict[str, dict] = field(default_factory=dict)
     # Live chats read every full run (see chat.py; registered with `chat <url>`): video_id ->
     # {title, channel, own (this channel's stream), reg, done (None while read, "removed",
     # "ended"), at, checked, ok, upto (the newest item seen), fails, problem, gaps, gap}.
@@ -196,6 +199,7 @@ class State:
             thumbs={k: dict(v) for k, v in (data.get("thumbs") or {}).items() if isinstance(v, dict)},
             thumbs_listed=data.get("thumbs_listed"),
             thumbs_listed_ok=data.get("thumbs_listed_ok"),
+            titles={k: dict(v) for k, v in (data.get("titles") or {}).items() if isinstance(v, dict)},
             chats={k: dict(v) for k, v in (data.get("chats") or {}).items() if isinstance(v, dict)},
             chat_log={k: dict(v) for k, v in (data.get("chat_log") or {}).items() if isinstance(v, dict)},
             extra={k: v for k, v in data.items() if k not in KNOWN_KEYS},
@@ -219,6 +223,7 @@ class State:
             "thumbs": self.thumbs,
             "thumbs_listed": self.thumbs_listed,
             "thumbs_listed_ok": self.thumbs_listed_ok,
+            "titles": self.titles,
             "chats": self.chats,
             "chat_log": self.chat_log,
         }
@@ -288,6 +293,17 @@ class State:
             self.thumbs[key] = merged
         self.thumbs_listed = _max_iso(self.thumbs_listed, other.thumbs_listed)
         self.thumbs_listed_ok = _max_iso(self.thumbs_listed_ok, other.thumbs_listed_ok)
+        for key, theirs in other.titles.items():
+            mine = self.titles.get(key)
+            if mine is None:
+                self.titles[key] = dict(theirs)
+                continue
+            # The copy that changed last wins (an announced title is never announced again:
+            # announcing it moves "at" on); the latest watch-page look counts either way.
+            keep = dict(theirs) if _max_iso(mine.get("at"), theirs.get("at")) != mine.get("at") else dict(mine)
+            if looked := _max_iso(mine.get("looked"), theirs.get("looked")):
+                keep["looked"] = looked
+            self.titles[key] = keep
         for key, theirs in other.chats.items():
             mine = self.chats.get(key)
             if mine is None:
@@ -351,6 +367,7 @@ class State:
                          and ((t := parse_time(v.get("listed"))) is None or t.timestamp() >= thumb_cutoff)),
                         key=lambda kv: str(kv[1].get("listed") or ""), reverse=True)
         self.thumbs = dict(thumbs[:THUMB_MAX_ENTRIES])
+        self.titles = {k: v for k, v in self.titles.items() if isinstance(v, dict) and k in self.thumbs}
         chat_cutoff = now_ts - CHAT_KEEP_DAYS * 86400
         self.chats = {k: v for k, v in self.chats.items() if isinstance(v, dict) and (
             not v.get("done") or (t := parse_time(v.get("at"))) is None or t.timestamp() >= chat_cutoff)}

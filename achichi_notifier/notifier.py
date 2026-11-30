@@ -21,6 +21,8 @@ from .discord_api import DiscordClient, DiscordError, mark_preview
 from .state import (BACKLOG_PREFIX, DiscordStateStore, FileStateStore, State, as_int, bump_reg, next_reg,
                     now_iso, parse_time)
 from .thumbnails import ThumbnailWatch
+from .titles import TitleWatch, change_key
+from .titles import clean as clean_title
 from .youtube import (
     VIDEO_TABS, ChannelMeta, Post, PostsPage, VideoInfo, VideoRef, YouTubeClient, YouTubeError,
     approx_age_hours,
@@ -58,9 +60,12 @@ START_HEADLINE = render.HEADLINES["live_now"]
 @dataclass
 class Notification:
     kind: str  # key of render.HEADLINES
-    # "video" | "post" | "live_start" (a slot announced earlier went on air) | "thumbnail" | "chat"
+    # "video" | "post" | "live_start" (a slot announced earlier went on air) | "thumbnail" | "title"
+    # | "chat"
     item_type: str
-    item_id: str  # for a thumbnail: "<video id>@<its new version>"; for chat: its chat_log key
+    # for a thumbnail: "<video id>@<its new version>"; a title: "<video id>@<titles.change_key>";
+    # chat: its chat_log key
+    item_id: str
     sort_key: datetime
     payload: dict
     files: list = field(default_factory=list)  # (name, bytes) uploaded with the payload
@@ -90,6 +95,7 @@ class CollectResult:
     member_detail: str | None = None
     cookie_source: str | None = None  # firefox | file | env
     thumb_problem: str | None = None  # thumbnail checks need a look (see _thumb_alert)
+    title_problem: str | None = None  # title checks need a look (the same)
     chat_kept: list = field(default_factory=list)  # chat messages kept this run (chat.py)
     queued: set = field(default_factory=set)
 
@@ -223,6 +229,12 @@ def _mark_handled(state: State, note: Notification) -> None:
         if entry is not None:  # never announced again (State.merge_from keeps the time)
             entry["notice"] = now_iso()
         return
+    if note.item_type == "title":
+        video_id, _, key = note.item_id.partition("@")
+        entry = state.titles.get(video_id)
+        if entry is not None and entry.get("rename") and change_key(entry) == key:
+            entry.update(name=entry.pop("rename"), at=now_iso())  # announced: never again
+        return
     if note.item_type == "thumbnail":
         video_id, _, version = note.item_id.partition("@")
         entry = state.thumbs.get(video_id)
@@ -330,6 +342,9 @@ class Notifier:
             new = new[: self.cfg.max_new_per_run]
         for ref in new:
             info = self.yt.fetch_video_info(ref)
+            if info.from_watch_page and not info.gone and (title := clean_title(info.title)) not in ("", ref.video_id):
+                # Its title as its notice shows it (the tabs' copy can lag): titles.py goes on from here.
+                state.titles[ref.video_id] = {"name": title, "at": self.now.replace(microsecond=0).isoformat()}
             entry = state.live.get(ref.video_id) or {}
             if entry.get("external") and entry.get("done") == "removed":
                 entry = _adopt_removed(state, ref.video_id)  # first listed here
@@ -541,8 +556,9 @@ class Notifier:
     # ------------------------------------------------------------------ thumbnails
 
     def check_thumbnails(self, state: State, result: CollectResult) -> None:
-        """Changed thumbnails (see thumbnails.py). A secondary feature: whatever goes wrong
-        here is logged and reported, never stops this run's other notifications."""
+        """Changed thumbnails (see thumbnails.py), then titles (titles.py, from the listings
+        read here). Secondary features: whatever goes wrong here is logged and reported, never
+        stops this run's other notifications."""
         if "videos" not in state.seeded:
             return  # no listing has ever worked: nothing to go by
         watch = ThumbnailWatch(self.yt, self.now, self.cfg.thumb_dir, dry_run=self.dry_run,
@@ -553,13 +569,32 @@ class Notifier:
         except Exception as exc:  # noqa: BLE001
             log.exception("thumbnail check failed")
             result.thumb_problem = f"確認中にエラーが起きました（{exc.__class__.__name__}）"
-            return
-        result.thumb_problem = watch.problem
+            notices = []
+        else:
+            result.thumb_problem = watch.problem
+        self.check_titles(state, result, watch.listing)
         for notice in notices:
             result.queue(Notification(
                 kind=notice.kind, item_type="thumbnail", item_id=f"{notice.video_id}@{notice.version}",
                 sort_key=notice.sort_key, payload=notice.payload, files=notice.files,
                 retry_payload=notice.retry_payload,
+            ))
+
+    def check_titles(self, state: State, result: CollectResult, listing: dict) -> None:
+        """Changed titles of what the channel tabs listed this run (see titles.py)."""
+        watch = TitleWatch(self.yt, self.now, max_age=self.max_age)
+        try:
+            notices = watch.run(state, listing, result.meta,
+                                lambda title: excluded_stream(self.cfg, "live_upcoming", title))
+        except Exception as exc:  # noqa: BLE001
+            log.exception("title check failed")
+            result.title_problem = f"確認中にエラーが起きました（{exc.__class__.__name__}）"
+            return
+        result.title_problem = watch.problem
+        for notice in notices:
+            result.queue(Notification(
+                kind=notice.kind, item_type="title", item_id=f"{notice.video_id}@{notice.key}",
+                sort_key=notice.sort_key, payload=notice.payload,
             ))
 
     def check_chats(self, state: State, result: CollectResult) -> None:
@@ -946,24 +981,26 @@ THUMB_ALERT_INTERVAL = timedelta(hours=24)
 
 
 def _thumb_alert(cfg: Config, discord: DiscordClient | None, state: State, runner: dict,
-                 problem: str | None) -> None:
-    """Thumbnail checks keep running into trouble (or skipped a burst of changes): tell #管理,
-    at most once a day."""
-    runner["thumb_problem_streak"] = int(runner.get("thumb_problem_streak") or 0) + 1 if problem else 0
-    if not problem or (runner["thumb_problem_streak"] < THUMB_ALERT_STREAK and "通知しませんでした" not in problem):
+                 problem: str | None, what: str = "thumbnails") -> None:
+    """Thumbnail (or title, what="titles") checks keep running into trouble, or skipped a burst
+    of changes: tell #管理, at most once a day for each."""
+    streak = "thumb_problem_streak" if what == "thumbnails" else "title_problem_streak"
+    runner[streak] = int(runner.get(streak) or 0) + 1 if problem else 0
+    if not problem or (runner[streak] < THUMB_ALERT_STREAK and "通知しませんでした" not in problem):
         return
     if discord is None or cfg.state_backend != "discord" or not cfg.state_channel_id:
         return
     now = datetime.now(timezone.utc)
-    if _fresh(state.alerts.get("thumbnails"), now, THUMB_ALERT_INTERVAL.total_seconds() / 60):
+    if _fresh(state.alerts.get(what), now, THUMB_ALERT_INTERVAL.total_seconds() / 60):
         return
-    message = (f"⚠️ **サムネイル変更の確認で問題が起きています**: {problem}\n"
-               "動画・配信の通知には影響しません。続くようなら `notifier.log` の thumbnail の行を確認してください。")
+    name, logger = ("サムネイル", "thumbnail") if what == "thumbnails" else ("タイトル", "title")
+    message = (f"⚠️ **{name}変更の確認で問題が起きています**: {problem}\n"
+               f"動画・配信の通知には影響しません。続くようなら `notifier.log` の {logger} の行を確認してください。")
     try:
         discord.send(cfg.state_channel_id, {"content": message, "allowed_mentions": {"parse": []}})
-        state.alerts["thumbnails"] = now_iso()
+        state.alerts[what] = now_iso()
     except DiscordError as exc:
-        log.warning("could not send the thumbnail alert: %s", exc)
+        log.warning("could not send the %s alert: %s", logger, exc)
 
 
 DESTINATION_ALERT_INTERVAL = timedelta(hours=12)
@@ -1212,6 +1249,7 @@ def run(cfg: Config, role: str = "primary", dry_run: bool = False) -> int:
         _browser_refresh_alert(cfg, sender, state, role)
     if mode == "full" and not dry_run:
         _thumb_alert(cfg, sender, state, runner, result.thumb_problem)
+        _thumb_alert(cfg, sender, state, runner, result.title_problem, what="titles")
 
     targets_all = dests.resolve(cfg, state)
     recent = _RecentlyPosted(sender) if sender is not None and not dry_run else None

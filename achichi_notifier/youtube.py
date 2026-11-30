@@ -71,6 +71,8 @@ class VideoRef:
     title: str | None = None
     published: datetime | None = None  # from RSS when available
     live_hint: str | None = None  # "upcoming" | "live" | None (from tab badges)
+    # The title as a channel tab lists it (not RSS, whose copy can lag): titles.py goes by it.
+    listed_title: str | None = None
 
     def merge(self, other: VideoRef) -> None:
         self.sources |= other.sources
@@ -79,6 +81,7 @@ class VideoRef:
         self.title = self.title or other.title
         self.published = self.published or other.published
         self.live_hint = self.live_hint or other.live_hint
+        self.listed_title = self.listed_title or other.listed_title
 
 
 @dataclass
@@ -332,7 +335,8 @@ def parse_video_items(content: Any, source: str) -> list[VideoRef]:
         if not video_id or video_id in seen or not VIDEO_ID_RE.fullmatch(video_id):
             continue
         seen.add(video_id)
-        refs.append(VideoRef(video_id, {source}, is_short, members, title or None, None, live_hint))
+        refs.append(VideoRef(video_id, {source}, is_short, members, title or None, None, live_hint,
+                             listed_title=title or None))
     return refs
 
 

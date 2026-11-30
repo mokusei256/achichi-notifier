@@ -20,6 +20,10 @@ HEADLINES = {
     "thumb_live": "🖼️ サムネイルが変更されました",
     "thumb_video": "🖼️ サムネイルが変更されました",
     "thumb_short": "🖼️ サムネイルが変更されました",
+    # A title of this channel's stream (slot or archive), video or short was changed.
+    "title_live": "✏️ タイトルが変更されました",
+    "title_video": "✏️ タイトルが変更されました",
+    "title_short": "✏️ タイトルが変更されました",
     # This channel's message in a live chat registered with `chat` (e.g. the free chat).
     "chat": "💬 チャット欄に書き込みがありました",
     "chat_pinned": "📌 チャット欄のメッセージが固定されました",
@@ -41,13 +45,16 @@ GROUPS = {
     "post": "post", "member_post": "post", "collab_live": "live",
     "thumb_live": "live", "thumb_video": "video", "thumb_short": "short",
     "chat": "live", "chat_pinned": "live",
+    "title_live": "live", "title_video": "video", "title_short": "short",
 }
 # Notification kinds a destination takes or leaves on their own (destinations.KIND_CHOICES);
 # every other kind goes by its GROUPS entry.
 DEST_KINDS = {"member_post": "member_post", "collab_live": "collab",
               "thumb_live": "thumbnail", "thumb_video": "thumbnail", "thumb_short": "thumbnail",
-              "chat": "chat", "chat_pinned": "chat"}
+              "chat": "chat", "chat_pinned": "chat",
+              "title_live": "title", "title_video": "title", "title_short": "title"}
 THUMB_COLOR = 0xF1C40F
+TITLE_COLOR = 0x1ABC9C
 CHAT_COLOR = 0x9B59B6
 CHAT_KIND_LABELS = {"chat": "チャット", "superchat": "スーパーチャット", "sticker": "スーパーステッカー",
                     "membership": "メンバーシップ"}
@@ -177,6 +184,23 @@ def thumb_payload(kind: str, title: str, url: str, label: str, meta: ChannelMeta
         embed["author"] = author
     embeds = [embed, {"url": url, "image": {"url": after}}] if before else [embed]
     return {"content": _content(kind, None), "embeds": embeds, "allowed_mentions": _allowed_mentions(None)}
+
+
+def title_payload(kind: str, url: str, old: str, new: str, label: str, meta: ChannelMeta | None,
+                  changed: datetime, image: str) -> dict:
+    """A changed title: the old and the new one, with the video's current thumbnail."""
+    embed: dict = {
+        "title": _cut(new, 256),
+        "url": url,
+        "color": TITLE_COLOR,
+        "description": _cut(f"**変更前**\n{old}\n**変更後**\n{new}", 4000),
+        "thumbnail": {"url": image},
+        "footer": {"text": f"YouTube・タイトル変更・{label}"},
+        "timestamp": changed.isoformat(),
+    }
+    if author := _author(meta):
+        embed["author"] = author
+    return {"content": _content(kind, None), "embeds": [embed], "allowed_mentions": _allowed_mentions(None)}
 
 
 def chat_payload(entry: dict, url: str, stream_title: str | None, meta: ChannelMeta | None,

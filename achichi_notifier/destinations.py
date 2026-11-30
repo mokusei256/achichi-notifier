@@ -16,12 +16,12 @@ MAIN = "main"
 # What a destination can receive. member_post is separate from post so a server can get
 # public posts without the members-only links (or the other way round). The opt-in kinds go
 # to the .env destination ("main") only, unless a `dest add` destination lists them in --kinds:
-# collab = start notices of `watch` streams on other channels; thumbnail = a changed thumbnail
-# of this channel's videos, shorts or streams.
+# collab = start notices of `watch` streams on other channels; thumbnail / title = a changed
+# thumbnail / title of this channel's videos, shorts or streams.
 # chat (this channel's messages in a live chat registered with `chat`, see chat.py) goes only to
 # a `dest add` destination whose --kinds lists it: never to main, never by default.
-KIND_CHOICES = ("video", "short", "live", "post", "member_post", "collab", "thumbnail", "chat")
-OPT_IN_KINDS = ("collab", "thumbnail")
+KIND_CHOICES = ("video", "short", "live", "post", "member_post", "collab", "thumbnail", "title", "chat")
+OPT_IN_KINDS = ("collab", "thumbnail", "title")
 DEST_ONLY_KINDS = ("chat",)
 DEFAULT_KINDS = tuple(k for k in KIND_CHOICES if k not in OPT_IN_KINDS + DEST_ONLY_KINDS)
 MAIN_KINDS = tuple(k for k in KIND_CHOICES if k not in DEST_ONLY_KINDS)
