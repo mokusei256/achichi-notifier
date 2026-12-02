@@ -2,8 +2,8 @@
 
 Registered chats are read every full run (see chat.py). What is kept stays in the state
 (`chat --log` shows it); what a run keeps is also sent to the destinations that take the "chat"
-kind (`dest add <name> --channel <id> --kinds chat`; never main). What the chat shows when it is
-registered is kept without being sent.
+kind (main, and every `dest add` one unless its --kinds leaves chat out). What the chat shows
+when it is registered is kept without being sent.
 """
 
 from __future__ import annotations

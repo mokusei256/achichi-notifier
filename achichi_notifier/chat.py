@@ -7,9 +7,9 @@ chat that is more than a day of it) and its pinned message. Kept in state.chat_l
   * the pinned message: in a chat of this channel's own stream whoever wrote it (only the
     channel and its moderators can pin), elsewhere only when this channel wrote it.
 `chat --log` lists what was kept, and notifier.log has a line for each new one. What a run keeps
-is announced (Notifier.check_chats) to the destinations that take the "chat" kind (`dest add
-... --kinds chat`; never main): what the chat showed when it was registered is kept without
-being sent. When a page no longer reaches back to the newest item seen before, messages in
+is announced (Notifier.check_chats) to the destinations that take the "chat" kind (main, and
+every `dest add` one unless its --kinds leaves chat out): what the chat showed when it was
+registered is kept without being sent. When a page no longer reaches back to the newest item seen before, messages in
 between may have been missed (a busy chat): that is logged and counted (`chat --list`).
 
 A chat that cannot be read is retried; after an hour of failures only once an hour. Its watch

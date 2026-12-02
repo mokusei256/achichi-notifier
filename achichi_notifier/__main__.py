@@ -295,8 +295,8 @@ def main(argv: list[str] | None = None) -> int:
     p_watch.add_argument("--remove", metavar="URL_OR_ID", help="stop watching this stream")
 
     p_chat = sub.add_parser("chat", help="keep this channel's messages (and what it pins) from a stream's "
-                                          "live chat, e.g. the free chat; new ones are sent only to the "
-                                          "destinations whose --kinds include chat (never main)")
+                                          "live chat, e.g. the free chat; new ones are sent to the "
+                                          "destinations taking chat (main and, by default, every other)")
     p_chat.add_argument("url", nargs="?", help="the stream's URL or video id (with --log: only its chat)")
     p_chat.add_argument("--list", action="store_true", help="show the registered chats")
     p_chat.add_argument("--log", action="store_true", help="show the kept messages")
@@ -314,9 +314,7 @@ def main(argv: list[str] | None = None) -> int:
     for group in ("video", "short", "live", "post"):
         d_add.add_argument(f"--{group}-channel", help=f"separate channel id for {group} notifications")
     d_add.add_argument("--kinds", help=f"comma list of {','.join(dests.KIND_CHOICES)} "
-                       f"(default for a new destination: all but "
-                       f"{','.join(dests.OPT_IN_KINDS + dests.DEST_ONLY_KINDS)}; "
-                       f"{','.join(dests.DEST_ONLY_KINDS)} never goes to main)")
+                       f"(default for a new destination: all but {','.join(dests.OPT_IN_KINDS)})")
     for key in dests.KIND_CHOICES:
         d_add.add_argument(f"--mention-{key.replace('_', '-')}", dest=f"mention_{key}",
                            help=f"mention for {key}, e.g. '<@&ROLE_ID>' or @everyone")

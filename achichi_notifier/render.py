@@ -167,15 +167,18 @@ def post_payload(post: Post, meta: ChannelMeta | None, mention: str | None) -> d
 
 
 def thumb_payload(kind: str, title: str, url: str, label: str, meta: ChannelMeta | None,
-                  changed: datetime, after: str, before: str | None) -> dict:
+                  changed: datetime, after: str, before: str | None, before_known: bool = False) -> dict:
     """A changed thumbnail: the old and the new image side by side (two embeds with the same
-    link make one embed with both images), or the new one alone when the old one is unknown.
+    link make one embed with both images), or the new one alone when the old one is unknown
+    (before_known: there is one, but this message cannot carry it, e.g. a retry by link).
     `after` / `before` are image URLs (attachment://... for uploaded files)."""
+    alone = ("変更後のサムネイルです（変更前の画像は付けられませんでした）。" if before_known
+             else "変更後のサムネイルです（変更前の画像はありません）。")
     embed: dict = {
         "title": _cut(title, 256),
         "url": url,
         "color": THUMB_COLOR,
-        "description": "左が変更前、右が変更後です。" if before else "変更後のサムネイルです（変更前の画像はありません）。",
+        "description": "左が変更前、右が変更後です。" if before else alone,
         "image": {"url": before or after},
         "footer": {"text": f"YouTube・サムネイル変更・{label}"},
         "timestamp": changed.isoformat(),

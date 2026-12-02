@@ -20,7 +20,7 @@ from .config import Config, ConfigError
 from .discord_api import DiscordClient, DiscordError, mark_preview
 from .state import (BACKLOG_PREFIX, DiscordStateStore, FileStateStore, State, as_int, bump_reg, next_reg,
                     now_iso, parse_time)
-from .thumbnails import ThumbnailWatch
+from .thumbnails import ThumbnailWatch, superseded as thumb_superseded
 from .titles import TitleWatch, change_key
 from .titles import clean as clean_title
 from .youtube import (
@@ -599,7 +599,7 @@ class Notifier:
 
     def check_chats(self, state: State, result: CollectResult) -> None:
         """This channel's messages in the watched live chats (see chat.py). What a run keeps is
-        announced to the destinations that take "chat" (never main); one that reached no
+        announced to the destinations that take "chat"; one that reached no
         destination stays due for the next run. Whatever goes wrong is logged and the run goes on."""
         if chat_watch.active(state):
             watch = chat_watch.ChatWatch(self.yt, self.now, self.cfg.youtube_channel_id, announce=True)
@@ -1042,6 +1042,11 @@ def _retry_undelivered(state: State, discord: DiscordClient, recent, targets_all
             continue
         channel, url, kind = entry.get("channel"), entry.get("url"), str(entry.get("kind") or "")
         payload = entry.get("payload")
+        if entry.get("item_type") == "thumbnail" and thumb_superseded(url, state.thumbs):
+            # The thumbnail changed again since: the retry would show the newer picture. The
+            # newer change's notice shows this version as its "before" instead.
+            entry["done"] = now_iso()
+            continue
         current = _targets_by_channel(targets_all, kind).get(channel) if kind in render.GROUPS else None
         if current is None or not isinstance(payload, dict):
             entry["done"] = now_iso()  # nobody takes this kind on this channel now: drop quietly

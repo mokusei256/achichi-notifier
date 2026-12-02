@@ -103,6 +103,20 @@ def notice_url(video_id: str, tab: str | None, version: int) -> str:
     return f"{watch_url(video_id, tab)}#thumbnail-{version:x}"
 
 
+_NOTICE_URL = re.compile(r"(?:[?&]v=|/shorts/)([\w-]{11})#thumbnail-([0-9a-f]+)$")
+
+
+def superseded(url: str | None, thumbs: dict) -> bool:
+    """The notice with this link (see notice_url) is about an older version than the one known
+    now: a retry of it (its image is a ?v= link, which gives the current picture) would show
+    the newer image."""
+    match = _NOTICE_URL.search(url or "")
+    if not match:
+        return False
+    entry = thumbs.get(match.group(1)) or {}
+    return max(as_int(entry.get("v")), as_int(entry.get("seen"))) > int(match.group(2), 16)
+
+
 class ThumbnailWatch:
     def __init__(self, yt, now: datetime, cache_dir: Path | None, dry_run: bool = False,
                  max_age: timedelta = timedelta(hours=72)):
@@ -375,7 +389,8 @@ class ThumbnailWatch:
                                              "attachment://after.jpg",
                                              "attachment://before.jpg" if before else None),
                 retry_payload=render.thumb_payload(kind, title, url, label, meta, changed,
-                                                   f"{THUMBS}/{video_id}/{name}?v={seen:x}", None),
+                                                   f"{THUMBS}/{video_id}/{name}?v={seen:x}", None,
+                                                   before_known=bool(before)),
                 files=files,
             ))
         return notices

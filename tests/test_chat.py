@@ -1,5 +1,5 @@
-"""This channel's messages in a registered live chat (e.g. the free chat): kept, and sent only to
-the destinations that take the "chat" kind (never main)."""
+"""This channel's messages in a registered live chat (e.g. the free chat): kept, and sent to the
+destinations that take the "chat" kind (main, and every other one by default)."""
 
 import logging
 from datetime import datetime, timedelta, timezone
@@ -214,7 +214,7 @@ def test_registering_keeps_what_the_channel_wrote_there_and_sends_nothing(wired,
     note = _msg("own1", OWNER, "🗓予定変更のお知らせ", T0 + timedelta(minutes=30), author="@AchichiMela")
     assert _register(wired, actions=[*_fans(0, 3), note, _pin(note), _msg("mod1", "UCmod", "mod", T0)]) == 0
     out = capsys.readouterr().out
-    assert "登録しました" in out and "予定変更のお知らせ" in out and "Discord には送りません" in out
+    assert "登録しました" in out and "予定変更のお知らせ" in out and "送り先「main」（チャンネル 1）に送ります" in out
     kept = _kept(tmp_path)
     assert [(e["id"], e["author"], e["kind"], bool(e["pinned"])) for e in kept] == [
         ("own1", "@AchichiMela", "chat", True)]
@@ -242,7 +242,7 @@ def test_registering_refuses_what_has_no_readable_chat(wired, tmp_path, capsys, 
 # ---------------------------------------------------------------------- reading every run
 
 
-def test_every_run_keeps_new_messages_of_the_channel_only_and_without_a_chat_destination_posts_nothing(wired, tmp_path, caplog):
+def test_every_run_keeps_new_messages_of_the_channel_only_and_announces_each_once(wired, tmp_path, caplog):
     _register(wired, actions=_fans(0, 3))
     assert _kept(tmp_path) == []
     ChatTube.chats[FREE] = [*_fans(0, 3), _msg("own1", OWNER, "配信は 21 時から", T0 + timedelta(minutes=10)),
@@ -251,8 +251,9 @@ def test_every_run_keeps_new_messages_of_the_channel_only_and_without_a_chat_des
         assert _run(wired) == 0
     assert [e["text"] for e in _kept(tmp_path)] == ["配信は 21 時から"]
     assert any("kept chat" in r.message and "配信は 21 時から" in r.message for r in caplog.records)
-    assert Discord.posted == []
-    _run(wired)  # seen again: kept once
+    assert [(ch, p["embeds"][0]["description"]) for ch, p in Discord.posted] == [("1", "配信は 21 時から")]
+    Discord.posted = []
+    _run(wired)  # seen again: kept once, announced once
     assert len(_kept(tmp_path)) == 1 and Discord.posted == []
 
 
@@ -473,31 +474,38 @@ def test_no_chat_registered_means_no_chat_page_is_read(wired):
 
 # ---------------------------------------------------------------------- announcing
 
-CHAT_CH, FRIEND_CH, MAIN_CH = "777", "500", "1"
+CHAT_CH, FRIEND_CH, MAIN_CH, OLDER_CH = "777", "500", "1", "600"
 
 
 def _chat_dest(tmp_path, kinds=("chat",), channel=CHAT_CH):
+    """chatdest takes only chat, friend the default kinds, older the kinds saved before chat was
+    one of them."""
     state = _state(tmp_path)
     state.setdefault("destinations", {})["chatdest"] = {
         "channels": {"default": channel}, "kinds": list(kinds), "enabled": True}
     state["destinations"]["friend"] = {"channels": {"default": FRIEND_CH},
                                        "kinds": list(dests.DEFAULT_KINDS), "enabled": True}
+    state["destinations"]["older"] = {"channels": {"default": OLDER_CH},
+                                      "kinds": ["video", "short", "live", "post", "member_post"], "enabled": True}
     _write_state(tmp_path, state)
 
 
-def _chat_posts():
-    return [(ch, p) for ch, p in Discord.posted if "チャット欄" in p.get("content", "")]
+def _chat_posts(channel=CHAT_CH):
+    """The chat notices posted (to `channel`; None: to any channel)."""
+    return [(ch, p) for ch, p in Discord.posted
+            if "チャット欄" in p.get("content", "") and channel in (None, ch)]
 
 
-def test_only_what_a_run_keeps_is_sent_and_only_to_the_destinations_that_take_chat(wired, tmp_path):
+def test_only_what_a_run_keeps_is_sent_and_to_every_destination_that_takes_chat(wired, tmp_path):
     old = _msg("own0", OWNER, "登録前のお知らせ", T0, author="@AchichiMela")
     _register(wired, actions=[old, _pin(old)])
     _chat_dest(tmp_path)
     new = _msg("own1", OWNER, "21 時から @everyone 配信します", T0 + timedelta(minutes=10), author="@AchichiMela")
     ChatTube.chats[FREE] = [old, _pin(old), new, _msg("fan9", "UCfan", "了解", T0 + timedelta(minutes=11))]
     assert _run(wired) == 0
+    assert sorted(ch for ch, _ in _chat_posts(None)) == sorted([MAIN_CH, CHAT_CH, FRIEND_CH])  # not older
     posts = _chat_posts()
-    assert [ch for ch, _ in posts] == [CHAT_CH]  # not main, not a destination with the default kinds
+    assert len(posts) == 1
     payload = posts[0][1]
     embed = payload["embeds"][0]
     assert payload["content"] == "💬 チャット欄に書き込みがありました"
@@ -510,7 +518,7 @@ def test_only_what_a_run_keeps_is_sent_and_only_to_the_destinations_that_take_ch
     assert log[f"{FREE}/own1"]["notice"] not in (None, chat.DUE) and "notice" not in log[f"{FREE}/own0"]
     Discord.posted = []
     _run(wired)  # announced once
-    assert _chat_posts() == []
+    assert _chat_posts(None) == []
 
 
 def test_a_new_pinned_message_is_announced_once_as_pinned(wired, tmp_path):
@@ -542,8 +550,22 @@ def test_a_message_already_in_the_channel_is_not_sent_again(wired, tmp_path, mon
     monkeypatch.setattr(Discord, "recent_urls",
                         lambda self, channel_id, limit=50: {chat.chat_url(FREE, "own1")})
     _run(wired)
-    assert _chat_posts() == []
+    assert _chat_posts(None) == []
     assert _state(tmp_path)["chat_log"][f"{FREE}/own1"]["notice"] != chat.DUE
+
+
+def test_a_message_already_in_one_channel_still_goes_to_the_others(wired, tmp_path, monkeypatch):
+    _register(wired, actions=[])
+    _chat_dest(tmp_path)
+    ChatTube.chats[FREE] = [_msg("own1", OWNER, "一つめ", T0)]
+    url = chat.chat_url(FREE, "own1")
+    monkeypatch.setattr(Discord, "recent_urls",
+                        lambda self, channel_id, limit=50: {url} if channel_id == CHAT_CH else set())
+    _run(wired)
+    assert sorted(ch for ch, _ in _chat_posts(None)) == [MAIN_CH, FRIEND_CH]
+    Discord.posted = []
+    _run(wired)
+    assert _chat_posts(None) == []
 
 
 def test_a_message_that_reached_no_destination_is_sent_by_the_next_run(wired, tmp_path, monkeypatch, capsys):
@@ -553,7 +575,7 @@ def test_a_message_that_reached_no_destination_is_sent_by_the_next_run(wired, tm
     send = Discord.send
 
     def failing(self, channel_id, payload, files=None):
-        if channel_id == CHAT_CH:
+        if "チャット欄" in payload.get("content", ""):
             raise DiscordError("HTTP 503", 503)
         return send(self, channel_id, payload, files)
     monkeypatch.setattr(Discord, "send", failing)
@@ -563,7 +585,8 @@ def test_a_message_that_reached_no_destination_is_sent_by_the_next_run(wired, tm
     assert "送信待ち" in capsys.readouterr().out
     monkeypatch.setattr(Discord, "send", send)
     assert _run(wired) == 0
-    assert [p["embeds"][0]["description"] for _, p in _chat_posts()] == ["届くまで"]
+    assert sorted((ch, p["embeds"][0]["description"]) for ch, p in _chat_posts(None)) == [
+        (MAIN_CH, "届くまで"), (FRIEND_CH, "届くまで"), (CHAT_CH, "届くまで")]
 
 
 def test_a_message_waiting_longer_than_the_age_limit_is_given_up(wired, tmp_path):
@@ -578,7 +601,7 @@ def test_a_message_waiting_longer_than_the_age_limit_is_given_up(wired, tmp_path
     ChatTube.chats[FREE] = []
     _run(wired)
     entry = _state(tmp_path)["chat_log"][f"{FREE}/own1"]
-    assert _chat_posts() == [] and entry["notice"] != chat.DUE and entry["unsent"] == "too_old"
+    assert _chat_posts(None) == [] and entry["notice"] != chat.DUE and entry["unsent"] == "too_old"
 
 
 def test_at_most_so_many_chat_notices_per_run_the_rest_next_run(wired, tmp_path, monkeypatch):
@@ -599,13 +622,13 @@ def test_while_stopped_a_chat_notice_is_held_back_and_never_sent_later(wired, tm
     monkeypatch.setattr(control, "pause_reason", lambda cfg, discord: "stop marker")
     ChatTube.chats[FREE] = [_msg("own1", OWNER, "停止中", T0)]
     _run(wired)
-    assert _chat_posts() == []
+    assert _chat_posts(None) == []
     state = _state(tmp_path)
     assert state["chat_log"][f"{FREE}/own1"]["notice"] != chat.DUE
     assert [m["kind"] for m in state["muted"].values()] == ["chat"]
     monkeypatch.setattr(control, "pause_reason", lambda cfg, discord: None)
     _run(wired)
-    assert _chat_posts() == []
+    assert _chat_posts(None) == []
 
 
 def test_a_super_chat_notice_says_so_and_an_empty_text_still_makes_a_valid_embed():
@@ -629,23 +652,24 @@ def test_while_stopped_also_what_is_over_the_per_run_limit_is_held_back(wired, t
     assert sorted(m["kind"] for m in state["muted"].values()) == ["chat"] * 3
     monkeypatch.setattr(control, "pause_reason", lambda cfg, discord: None)
     _run(wired)
-    assert _chat_posts() == []
+    assert _chat_posts(None) == []
 
 
-def test_chat_never_goes_to_main_nor_to_a_destination_by_default(wired):
+def test_chat_goes_to_main_and_by_default_to_every_destination(wired):
     main = dests.main_destination(wired)
-    assert not main.wants("chat") and main.wants("collab_live") and main.wants("thumb_live")
-    assert "chat" not in dests.DEFAULT_KINDS and "chat" in dests.KIND_CHOICES
-    assert not dests.Destination.from_dict("x", {"channels": {"default": "5"}}).wants("chat_pinned")
-    assert dests.Destination.from_dict("x", {"channels": {"default": "5"}, "kinds": ["chat"]}).wants("chat_pinned")
+    assert main.wants("chat") and main.wants("chat_pinned") and main.wants("collab_live") and main.wants("thumb_live")
+    assert main.channel_for("chat") == wired.channel_ids["live"] and main.mention_for("chat") is None
+    assert "chat" in dests.DEFAULT_KINDS and "chat" in dests.KIND_CHOICES
+    assert dests.Destination.from_dict("x", {"channels": {"default": "5"}}).wants("chat_pinned")
+    assert not dests.Destination.from_dict("x", {"channels": {"default": "5"}, "kinds": ["video"]}).wants("chat")
 
 
 def test_registering_says_where_new_messages_go(wired, tmp_path, capsys):
     _chat_dest(tmp_path)
     _register(wired, actions=[_msg("own1", OWNER, "いまある", T0)])
     out = capsys.readouterr().out
-    assert "送り先「chatdest」（チャンネル 777）に送ります" in out and "friend" not in out
-    assert Discord.posted == []
+    assert "送り先「main」（チャンネル 1）、「chatdest」（チャンネル 777）、「friend」（チャンネル 500）に送ります" in out
+    assert "older" not in out and Discord.posted == []
 
 
 # ---------------------------------------------------------------------- the other commands

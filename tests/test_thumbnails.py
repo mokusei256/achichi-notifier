@@ -446,7 +446,38 @@ def test_a_destination_that_missed_it_gets_the_new_image_by_link(wired, tmp_path
     [(payload, files)] = _notices("700")
     assert files == [] and len(payload["embeds"]) == 1
     assert payload["embeds"][0]["image"]["url"] == f"https://i.ytimg.com/vi/arch0000001/maxresdefault.jpg?v={version:x}"
+    assert payload["embeds"][0]["description"] == "変更後のサムネイルです（変更前の画像は付けられませんでした）。"
     assert len(_notices("1")) == 1
+
+
+def test_a_retry_is_dropped_once_the_thumbnail_changed_again(wired, tmp_path):
+    _add_dest(tmp_path, "fans", "700", ["thumbnail"])
+    _later(tmp_path, 31)
+    first = _change("arch0000001")
+    Discord.fail = {"700": 503}
+    _run(wired)  # main gets it, fans is to be retried
+    Discord.fail = {}
+    second = _change("arch0000001", seconds=60)
+    _later(tmp_path, 6)  # the next run, which checks it again (it changed lately)
+    Discord.posted = []
+    _run(wired)  # the retry would show the newer picture under the first change: dropped
+    [(payload, files)] = _notices("700")
+    assert payload["embeds"][0]["url"].endswith(f"#thumbnail-{second:x}") and second > first
+    assert [name for name, _ in files] == ["before.jpg", "after.jpg"]  # the first change is its "before"
+    assert len(_notices("1")) == 1
+    assert all(e["done"] for e in _state(tmp_path)["undelivered"].values())
+    assert not any(e.get("lost") for e in _state(tmp_path)["undelivered"].values())
+
+
+def test_superseded_reads_the_version_from_the_notice_link():
+    thumbs = {"arch0000001": {"v": 0x20, "seen": 0x30}, "short000001": {"v": 0x10}}
+    assert thumbnails.superseded("https://www.youtube.com/watch?v=arch0000001#thumbnail-20", thumbs)
+    assert not thumbnails.superseded("https://www.youtube.com/watch?v=arch0000001#thumbnail-30", thumbs)
+    assert not thumbnails.superseded("https://www.youtube.com/shorts/short000001#thumbnail-10", thumbs)
+    assert thumbnails.superseded("https://www.youtube.com/shorts/short000001#thumbnail-f", thumbs)
+    assert not thumbnails.superseded("https://www.youtube.com/watch?v=unknown0001#thumbnail-1", thumbs)
+    assert not thumbnails.superseded("https://www.youtube.com/watch?v=arch0000001", thumbs)
+    assert not thumbnails.superseded(None, thumbs)
 
 
 def test_a_change_while_stopped_is_never_announced_later(wired, tmp_path, monkeypatch):
