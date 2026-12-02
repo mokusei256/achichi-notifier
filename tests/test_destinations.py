@@ -393,6 +393,7 @@ def test_cli_add_list_disable_remove(monkeypatch, tmp_path, capsys):
     assert dest_cli.cmd_add(cfg, Args(name="plain", channel="123456789012345679")) == 0
     stored = json.loads((tmp_path / "state.json").read_text())["destinations"]["plain"]
     assert stored["kinds"] == sorted(dests.DEFAULT_KINDS) and "collab" not in stored["kinds"]
+    assert {"thumbnail", "title"} <= set(stored["kinds"]) and "chat" not in stored["kinds"]
     assert dest_cli.cmd_add(cfg, Args(name="plain", channel="123456789012345679",
                                       kinds="video,collab")) == 0
     assert json.loads((tmp_path / "state.json").read_text())["destinations"]["plain"]["kinds"] == [

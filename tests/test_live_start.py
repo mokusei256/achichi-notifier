@@ -529,7 +529,8 @@ def test_unreadable_watched_streams_are_throttled_and_never_crowd_out_one_in_its
     state = _state(tmp_path)
     for n in range(notifier.LIVE_CHECKS_PER_RUN + 1):  # deleted collabs registered days ahead
         state["live"][f"aaagone{n:04d}"] = {"scheduled": (_now() + timedelta(days=3)).isoformat(),
-                                            "done": None, "at": "2026-11-01T00:00:00+00:00", "external": True}
+                                            "done": None, "at": (_now() - timedelta(days=20)).isoformat(),
+                                            "external": True}
     state["live"]["zzzsoon0001"] = {"scheduled": (_now() + timedelta(minutes=5)).isoformat(),
                                     "done": None, "at": _now().isoformat(), "external": True}
     _write_state(tmp_path, state)
@@ -798,7 +799,7 @@ def test_watched_stream_listed_here_with_a_live_badge_is_announced_without_waiti
 def test_an_unreadable_look_before_the_window_is_retried_after_ten_minutes(wired, tmp_path):
     state = _state(tmp_path)
     state["live"]["retry10m001"] = {"scheduled": (_now() + timedelta(hours=3)).isoformat(), "done": None,
-                                    "at": "2026-11-01T00:00:00+00:00", "external": True}
+                                    "at": (_now() - timedelta(days=20)).isoformat(), "external": True}
     _write_state(tmp_path, state)
     Watch.pages = {"retry10m001": {"status": "blocked"}}
     _run(wired)
@@ -813,7 +814,7 @@ def test_streams_waiting_in_their_window_never_hold_back_an_early_start_elsewher
         state["live"][f"late{n:07d}"] = {"scheduled": (_now() - timedelta(hours=1)).isoformat(), "done": None,
                                          "at": _now().isoformat(), "external": True}
     state["live"]["zearly00001"] = {"scheduled": (_now() + timedelta(hours=3)).isoformat(), "done": None,
-                                    "at": "2026-11-01T00:00:00+00:00", "external": True}
+                                    "at": (_now() - timedelta(days=20)).isoformat(), "external": True}
     _write_state(tmp_path, state)
     Watch.pages = {f"late{n:07d}": {"status": "upcoming", "scheduled": _now() - timedelta(hours=1)}
                    for n in range(notifier.LIVE_CHECKS_PER_RUN)}
@@ -825,7 +826,7 @@ def test_streams_waiting_in_their_window_never_hold_back_an_early_start_elsewher
 def test_a_watched_stream_first_listed_here_is_not_looked_at_again_next_run(wired, tmp_path):
     state = _state(tmp_path)
     state["live"]["seenhere001"] = {"scheduled": (_now() + timedelta(hours=3)).isoformat(), "done": None,
-                                    "at": "2026-11-01T00:00:00+00:00", "external": True,
+                                    "at": (_now() - timedelta(days=20)).isoformat(), "external": True,
                                     "checked": (_now() - timedelta(minutes=40)).isoformat()}
     _write_state(tmp_path, state)
     _set_listing(_stream("seenhere001", "upcoming"))
@@ -877,7 +878,7 @@ def test_an_overdue_recheck_gets_the_last_slot_left_by_this_channels_streams(wir
     state["live"]["alate000001"] = {"scheduled": (_now() - timedelta(hours=1)).isoformat(), "done": None,
                                     "at": _now().isoformat(), "external": True}
     state["live"]["zearly00002"] = {"scheduled": (_now() + timedelta(hours=3)).isoformat(), "done": None,
-                                    "at": "2026-11-01T00:00:00+00:00", "external": True}
+                                    "at": (_now() - timedelta(days=20)).isoformat(), "external": True}
     _write_state(tmp_path, state)
     _set_listing(*[_stream(v, "upcoming") for v in own])
     Watch.pages = {v: {"status": "upcoming", "scheduled": _now() - timedelta(hours=1)} for v in own + ["alate000001"]}
@@ -888,9 +889,9 @@ def test_an_overdue_recheck_gets_the_last_slot_left_by_this_channels_streams(wir
 
 def test_unreadable_look_at_a_watched_stream_once_listed_here_is_retried_after_ten_minutes(wired, tmp_path):
     state = _state(tmp_path)
-    state["videos"]["oncelist001"] = "2026-11-20T00:00:00+00:00"  # it was listed here once
+    state["videos"]["oncelist001"] = (_now() - timedelta(days=10)).isoformat()  # it was listed here once
     state["live"]["oncelist001"] = {"scheduled": (_now() + timedelta(hours=3)).isoformat(), "done": None,
-                                    "at": "2026-11-01T00:00:00+00:00", "external": True}
+                                    "at": (_now() - timedelta(days=20)).isoformat(), "external": True}
     _write_state(tmp_path, state)
     Watch.pages = {"oncelist001": {"status": "blocked"}}
     _run(wired)
@@ -923,7 +924,7 @@ def test_with_one_look_left_a_stream_in_its_window_and_the_rechecks_take_turns(w
                                     "checked": (_now() - timedelta(minutes=5)).isoformat()}
     for n in range(3):  # streams with an unknown start time: a recheck is due every run
         state["live"][f"nostart{n:04d}"] = {"scheduled": None, "done": None, "external": True,
-                                            "at": "2026-11-01T00:00:00+00:00",
+                                            "at": (_now() - timedelta(days=20)).isoformat(),
                                             "checked": (_now() - timedelta(minutes=11)).isoformat()}
     _write_state(tmp_path, state)
     _set_listing(*[_stream(v, "upcoming") for v in own])
@@ -971,7 +972,7 @@ def test_a_watched_slot_of_this_channel_in_its_window_is_looked_at_with_the_othe
     state["live"]["vwatched001"].update(external=True, reg=_now().isoformat(), checked=_now().isoformat())
     for n in range(3):  # watched streams elsewhere with an unknown start: rechecks keep coming due
         state["live"][f"nostart{n:04d}"] = {"scheduled": None, "done": None, "external": True,
-                                            "at": "2026-11-01T00:00:00+00:00",
+                                            "at": (_now() - timedelta(days=20)).isoformat(),
                                             "checked": (_now() - timedelta(minutes=30)).isoformat()}
     _write_state(tmp_path, state)
     _set_listing(_stream("vwatched001", "upcoming"), *[_stream(v, "upcoming") for v in own])
@@ -1034,7 +1035,8 @@ def test_a_watch_given_up_without_a_start_time_and_listed_here_is_looked_at_righ
     state = _state(tmp_path)
     state["videos"]["nostrt00001"] = "2026-11-20T00:00:00+00:00"
     state["live"]["nostrt00001"] = {"scheduled": None, "done": given_up, "external": True,
-                                    "at": "2026-11-20T00:00:00+00:00", "reg": "2026-11-20T00:00:00+00:00",
+                                    "at": (_now() - timedelta(days=12)).isoformat(),
+                                    "reg": (_now() - timedelta(days=12)).isoformat(),
                                     "checked": (_now() - timedelta(minutes=1)).isoformat()}
     _write_state(tmp_path, state)
     _set_listing(_stream("nostrt00001", "upcoming"))  # the tab has no live badge yet

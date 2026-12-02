@@ -195,16 +195,17 @@ def test_at_most_three_watch_pages_per_run_the_rest_next_run(wired, tmp_path):
     assert len(_notices()) == 4
 
 
-def test_title_notices_go_only_to_destinations_taking_them(wired, tmp_path):
+def test_title_notices_go_to_every_destination_taking_them(wired, tmp_path):
     state = _state(tmp_path)
     state["destinations"] = {
         "friend": {"channels": {"default": "500"}, "kinds": list(dests.DEFAULT_KINDS), "enabled": True},
-        "fans": {"channels": {"default": "600"}, "kinds": ["title"], "enabled": True}}
+        "fans": {"channels": {"default": "600"}, "kinds": ["title"], "enabled": True},
+        "older": {"channels": {"default": "700"}, "kinds": ["video", "short", "live", "post", "member_post"], "enabled": True}}
     _write_state(tmp_path, state)
     TitleTube.listed["vid00000001"] = "新しい題"
     _run(wired)
-    assert len(_notices("1")) == 1 and len(_notices("600")) == 1 and _notices("500") == []
-    assert "title" in dests.OPT_IN_KINDS and "title" not in dests.DEFAULT_KINDS
+    assert [len(_notices(c)) for c in ("1", "500", "600", "700")] == [1, 1, 1, 0]
+    assert "title" in dests.DEFAULT_KINDS and "title" not in dests.OPT_IN_KINDS
 
 
 def test_new_videos_start_quietly_and_rss_titles_are_not_used(wired, tmp_path):

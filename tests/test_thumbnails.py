@@ -147,13 +147,15 @@ def test_shorts_and_videos_link_to_their_page_and_say_what_they_are(wired, tmp_p
     assert by_link["https://www.youtube.com/watch?v=vid00000001"]["embeds"][0]["footer"]["text"].endswith("・動画")
 
 
-def test_thumbnail_notices_go_only_to_destinations_taking_them(wired, tmp_path):
-    _add_dest(tmp_path, "friend", "500", list(dests.DEFAULT_KINDS))
+def test_thumbnail_notices_go_to_every_destination_taking_them(wired, tmp_path):
+    _add_dest(tmp_path, "friend", "500", list(dests.DEFAULT_KINDS))  # a new destination takes them
     _add_dest(tmp_path, "fans", "700", ["thumbnail"])
+    _add_dest(tmp_path, "older", "800", ["video", "short", "live", "post", "member_post"])  # kinds saved without thumbnail
     _later(tmp_path, 31)
     _change("arch0000001")
     _run(wired)
-    assert len(_notices("1")) == 1 and len(_notices("700")) == 1 and _notices("500") == []
+    assert [len(_notices(c)) for c in ("1", "500", "700", "800")] == [1, 1, 1, 0]
+    assert "thumbnail" in dests.DEFAULT_KINDS and "thumbnail" not in dests.OPT_IN_KINDS
 
 
 def _ids(notices):
