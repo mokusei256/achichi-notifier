@@ -26,7 +26,8 @@ PENDING_TTL_HOURS = 72
 BACKLOG_PREFIX = "backlog@"  # pending entries recorded at the members-only comparison baseline
 KNOWN_KEYS = {"version", "videos", "posts", "seeded", "runners", "alerts", "pending",
               "destinations", "destinations_updated", "undelivered", "muted", "live",
-              "thumbs", "thumbs_listed", "thumbs_listed_ok", "titles", "chats", "chat_log"}
+              "thumbs", "thumbs_listed", "thumbs_listed_ok", "titles", "chats", "chat_log",
+              "post_edits"}
 UNDELIVERED_KEEP_HOURS = 24
 LOST_REPORT_KEEP_DAYS = 7  # an unreported lost notification waits this long for the #管理 alert
 UNHANDLED_KEEP_DAYS = 30  # an undelivered entry no run has handled yet (bot stopped meanwhile)
@@ -38,6 +39,8 @@ THUMB_KEEP_DAYS = 30  # thumbnail tracking of a video no listing has shown since
 THUMB_MAX_ENTRIES = 3000
 CHAT_KEEP_DAYS = 30  # a chat no longer read (removed with `chat --remove`, or its stream ended)
 CHAT_LOG_MAX_ENTRIES = 1000  # messages kept from watched chats (see chat.py), newest first
+POST_EDIT_KEEP_DAYS = 30  # a members-only post no member view has shown since (see post_edits.py)
+POST_EDIT_MAX_ENTRIES = 300
 
 
 def now_iso() -> str:
@@ -173,6 +176,11 @@ class State:
     # What was kept from them (this channel's own messages, and what it pinned):
     # "video_id/message_id" -> {video, id, kind, author, author_id, text, at, seen, pinned}.
     chat_log: dict[str, dict] = field(default_factory=dict)
+    # Members-only posts of the member's view, by short hashes of their parts (see
+    # post_edits.py; never their content): post_id -> {t, i, p, v: the announced (at first the
+    # found) version, next: an edited version due for a notice, at: when the hashes were set,
+    # seen: when a member view last showed the post}.
+    post_edits: dict[str, dict] = field(default_factory=dict)
     # Unknown top-level keys written by a newer version are carried through untouched,
     # so an older copy of the bot (e.g. on the Mac) never erases them.
     extra: dict = field(default_factory=dict)
@@ -202,6 +210,7 @@ class State:
             titles={k: dict(v) for k, v in (data.get("titles") or {}).items() if isinstance(v, dict)},
             chats={k: dict(v) for k, v in (data.get("chats") or {}).items() if isinstance(v, dict)},
             chat_log={k: dict(v) for k, v in (data.get("chat_log") or {}).items() if isinstance(v, dict)},
+            post_edits={k: dict(v) for k, v in (data.get("post_edits") or {}).items() if isinstance(v, dict)},
             extra={k: v for k, v in data.items() if k not in KNOWN_KEYS},
         )
 
@@ -226,6 +235,7 @@ class State:
             "titles": self.titles,
             "chats": self.chats,
             "chat_log": self.chat_log,
+            "post_edits": self.post_edits,
         }
 
     def merge_from(self, other: State) -> None:
@@ -326,6 +336,17 @@ class State:
                 mine["notice"] = notice
             if theirs.get("unsent") and not mine.get("unsent"):
                 mine["unsent"] = theirs["unsent"]
+        for key, theirs in other.post_edits.items():
+            mine = self.post_edits.get(key)
+            if mine is None:
+                self.post_edits[key] = dict(theirs)
+                continue
+            # The copy whose hashes were set last wins (an announced edit moves "at" on, so it is
+            # never announced again); the latest sighting counts either way.
+            keep = dict(theirs) if _max_iso(mine.get("at"), theirs.get("at")) != mine.get("at") else dict(mine)
+            if seen := _max_iso(mine.get("seen"), theirs.get("seen")):
+                keep["seen"] = seen
+            self.post_edits[key] = keep
         # A pending post that either side has since announced or seen publicly is settled.
         for key in [k for k in self.pending if k in self.posts]:
             del self.pending[key]
@@ -379,6 +400,11 @@ class State:
                              key=lambda kv: (kv[0] in showing, str(kv[1].get("at") or kv[1].get("seen") or "")),
                              reverse=True)
         self.chat_log = dict(log_entries[:CHAT_LOG_MAX_ENTRIES])
+        edit_cutoff = now_ts - POST_EDIT_KEEP_DAYS * 86400
+        edits = sorted(((k, v) for k, v in self.post_edits.items() if isinstance(v, dict)
+                        and ((t := parse_time(v.get("seen"))) is None or t.timestamp() >= edit_cutoff)),
+                       key=lambda kv: str(kv[1].get("seen") or ""), reverse=True)
+        self.post_edits = dict(edits[:POST_EDIT_MAX_ENTRIES])
         cutoff = datetime.now(timezone.utc).timestamp() - PENDING_TTL_HOURS * 3600
         self.pending = {k: v for k, v in self.pending.items()
                         if (t := parse_time(v.removeprefix(BACKLOG_PREFIX))) is None

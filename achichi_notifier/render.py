@@ -15,6 +15,7 @@ HEADLINES = {
     "live_archive": "📼 配信アーカイブが公開されました",
     "post": "📝 新しい投稿がありました",
     "member_post": "🔒 メンバー限定の投稿がありました",
+    "member_post_edit": "✏️ メンバー限定の投稿が編集されました",
     "collab_live": "🔴 配信が始まりました",  # a `watch` stream on another channel
     # A thumbnail of this channel's stream (slot or archive), video or short was changed.
     "thumb_live": "🖼️ サムネイルが変更されました",
@@ -42,14 +43,14 @@ COLORS = {
 GROUPS = {
     "video": "video", "premiere": "video", "short": "short",
     "live_upcoming": "live", "live_now": "live", "live_archive": "live",
-    "post": "post", "member_post": "post", "collab_live": "live",
+    "post": "post", "member_post": "post", "member_post_edit": "post", "collab_live": "live",
     "thumb_live": "live", "thumb_video": "video", "thumb_short": "short",
     "chat": "live", "chat_pinned": "live",
     "title_live": "live", "title_video": "video", "title_short": "short",
 }
 # Notification kinds a destination takes or leaves on their own (destinations.KIND_CHOICES);
 # every other kind goes by its GROUPS entry.
-DEST_KINDS = {"member_post": "member_post", "collab_live": "collab",
+DEST_KINDS = {"member_post": "member_post", "member_post_edit": "member_post_edit", "collab_live": "collab",
               "thumb_live": "thumbnail", "thumb_video": "thumbnail", "thumb_short": "thumbnail",
               "chat": "chat", "chat_pinned": "chat",
               "title_live": "title", "title_video": "title", "title_short": "title"}
@@ -163,6 +164,30 @@ def post_payload(post: Post, meta: ChannelMeta | None, mention: str | None) -> d
         "content": _content(kind, mention),
         "embeds": [embed],
         "allowed_mentions": _allowed_mentions(mention),
+    }
+
+
+def post_edit_payload(post: Post, url: str, changed: list[str], meta: ChannelMeta | None) -> dict:
+    """An edit of a members-only post: link-only like the post itself (never its text, images,
+    poll choices or attachments), with which parts changed. `url` is the post link with a
+    fragment naming this version, so the "already posted?" check tells edits apart."""
+    footer = "YouTube・投稿" + (f"・{post.published_text}" if post.published_text else "")
+    embed: dict = {
+        "title": "🔒 メンバー限定の投稿",
+        "url": url,
+        "description": "投稿が編集されました。内容はメンバー限定のため表示していません。\n"
+                       "リンク先（メンバーのみ閲覧可）で確認してください。",
+        "color": COLORS["member_post"],
+        "footer": {"text": footer},
+    }
+    if changed:
+        embed["fields"] = [{"name": "変わったところ", "value": "・".join(changed), "inline": False}]
+    if author := _author(meta):
+        embed["author"] = author
+    return {
+        "content": _content("member_post_edit", None),
+        "embeds": [embed],
+        "allowed_mentions": _allowed_mentions(None),
     }
 
 

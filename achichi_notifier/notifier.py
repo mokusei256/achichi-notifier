@@ -15,6 +15,7 @@ from functools import lru_cache
 from . import chat as chat_watch
 from . import control
 from . import destinations as dests
+from . import post_edits
 from . import render
 from .config import Config, ConfigError
 from .discord_api import DiscordClient, DiscordError, mark_preview
@@ -61,10 +62,10 @@ START_HEADLINE = render.HEADLINES["live_now"]
 class Notification:
     kind: str  # key of render.HEADLINES
     # "video" | "post" | "live_start" (a slot announced earlier went on air) | "thumbnail" | "title"
-    # | "chat"
+    # | "chat" | "post_edit" (a members-only post was edited)
     item_type: str
     # for a thumbnail: "<video id>@<its new version>"; a title: "<video id>@<titles.change_key>";
-    # chat: its chat_log key
+    # chat: its chat_log key; a post edit: "<post id>@<post_edits.version>"
     item_id: str
     sort_key: datetime
     payload: dict
@@ -235,6 +236,9 @@ def _mark_handled(state: State, note: Notification) -> None:
         if entry is not None and entry.get("rename") and change_key(entry) == key:
             entry.update(name=entry.pop("rename"), at=now_iso())  # announced: never again
         return
+    if note.item_type == "post_edit":
+        post_edits.settle(state, note.item_id, now_iso())
+        return
     if note.item_type == "thumbnail":
         video_id, _, version = note.item_id.partition("@")
         entry = state.thumbs.get(video_id)
@@ -273,6 +277,7 @@ class Notifier:
         self.yt = yt
         self.now = now or datetime.now(timezone.utc)
         self.max_age = timedelta(hours=cfg.max_age_hours)
+        self.edit_key = post_edits.make_key(cfg.discord_token)  # members-only post edits (post_edits.py)
         self.listed: set[str] = set()  # video ids in this run's channel tabs / RSS
         self.listing_complete = False  # every tab answered with videos this run
         self.refs: list[VideoRef] = []  # this run's listing (for check_thumbnails)
@@ -639,6 +644,19 @@ class Notifier:
             payload=render.post_payload(post, result.meta, None),  # mentions are per destination
         ))
 
+    def _queue_post_edit(self, result: CollectResult, post: Post, new: dict, changed: list[str],
+                         number: int, index: int) -> None:
+        item_id = post_edits.notice_id(post.post_id, number, new)
+        post = replace(post, members_only=True)
+        result.queue(Notification(
+            kind="member_post_edit", item_type="post_edit", item_id=item_id,
+            sort_key=self._post_sort_key(post, index),
+            # The fragment tells this edit's notice apart from the post's and the other edits'
+            # for the "already posted?" check.
+            payload=render.post_edit_payload(post, f"{post.url}#edit-{item_id.partition('@')[2]}",
+                                             changed, result.meta),
+        ))
+
     def _process_public(self, state: State, result: CollectResult, page: PostsPage,
                         exclude: set[str]) -> None:
         if "posts" not in state.seeded:
@@ -666,6 +684,10 @@ class Notifier:
     def _process_members(self, state: State, result: CollectResult, member_page: PostsPage,
                          public_page: PostsPage | None) -> None:
         badge, by_comparison = classify_member_posts(member_page, public_page)
+        # Edits are watched from the first member view on (every post found is only remembered).
+        edits = post_edits.watch(state, badge + by_comparison, self.now, self.edit_key, self.max_age)
+        for index, (post, new, changed, number) in enumerate(edits):
+            self._queue_post_edit(result, post, new, changed, number, index)
         if member_page.locked_without_id:
             log.warning("%d locked members-only post(s) had no recognizable id and were skipped",
                         member_page.locked_without_id)
@@ -1281,7 +1303,9 @@ def run(cfg: Config, role: str = "primary", dry_run: bool = False) -> int:
                     "kind": note.kind, "title": str(embed.get("title") or "")[:120], "at": now_iso(),
                     "why": stopped,
                 }
-                log.warning("stopped: did not send the %s notification %s", note.kind, note.item_id)
+                log.warning("stopped: did not send the %s notification %s", note.kind,
+                            "" if note.kind in ("member_post", "member_post_edit")
+                            else note.item_id)  # no members-only post ids in logs
             _mark_handled(state, note)  # never sent later, also after resume
             continue
         sent_or_present = 0
@@ -1339,7 +1363,7 @@ def run(cfg: Config, role: str = "primary", dry_run: bool = False) -> int:
             }
             record_failure(name, "temporary", f"{channel}: {exc}", note.url)
         _mark_handled(state, note)
-        if note.kind != "member_post":
+        if note.kind not in ("member_post", "member_post_edit"):  # no members-only post ids in logs
             log.info("%s %s %s -> %d destination(s)", "would notify" if dry_run else "notified",
                      "live start" if note.item_type == "live_start" else note.kind, note.item_id,
                      sent_or_present)
