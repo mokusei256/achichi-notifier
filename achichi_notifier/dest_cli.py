@@ -149,6 +149,10 @@ def cmd_add(cfg: Config, args) -> int:
         if other.name != name and shared:
             print(f"   ⚠️  チャンネル {', '.join(shared)} は送り先「{other.name}」でも使われています。"
                   "同じチャンネルには 1 回だけ送り、メンションはまとめて付けます。")
+    unlinked = [k for k in dests.NEEDS_MEMBER_POST if k in saved.kinds and "member_post" not in saved.kinds]
+    if unlinked:
+        print(f"   ※ {', '.join(unlinked)} は member_post も受け取る送り先にだけ送ります"
+              "（メン限投稿へのリンクなので）。この送り先には届きません。")
     if not saved.enabled:
         print(f"⚠️  [!!] この送り先は停止中です。送るには: uv run python -m achichi_notifier dest enable {name}")
     else:

@@ -15,7 +15,8 @@ from test_notifier import FakeDiscordClient, FakeYouTube, _cfg, _state, fake_you
 
 SECRET = "ひみつの本文"
 EDIT = render.HEADLINES["member_post_edit"]
-OWN, FRIEND = "700", "500"
+MAIN, OWN, FRIEND, OLD = "1", "700", "500", "600"
+TAKERS = [MAIN, FRIEND, OWN]  # every destination taking edits, in sending order
 MARK = "1 日前（編集済み）"
 KEY = post_edits.make_key("t")  # the `wired` config's bot token
 
@@ -50,8 +51,10 @@ def _with_destinations(tmp_path):
     store = FileStateStore(tmp_path / "state.json")
     state = store.load()
     state.destinations = {
-        "own": {"channels": {"default": OWN}, "kinds": [*dests.DEFAULT_KINDS, "member_post_edit"]},
+        "own": {"channels": {"default": OWN}, "kinds": list(dests.DEFAULT_KINDS)},
         "friend": {"channels": {"default": FRIEND}, "kinds": list(dests.DEFAULT_KINDS)},
+        # saved before edits were a default kind (or with --kinds leaving them out)
+        "old": {"channels": {"default": OLD}, "kinds": [k for k in dests.DEFAULT_KINDS if k != "member_post_edit"]},
     }
     state.destinations_updated = "2099-01-01T00:00:00+00:00"
     store.save(state)
@@ -59,6 +62,10 @@ def _with_destinations(tmp_path):
 
 def _sent(headline=EDIT):
     return [(c, p) for d in FakeDiscordClient.instances for c, p in d.sent if headline in p.get("content", "")]
+
+
+def _sent_to(channel, headline=EDIT):
+    return [p for c, p in _sent(headline) if c == channel]
 
 
 def _runs(wired, times=2):
@@ -77,7 +84,7 @@ def _link(post, number):
     return f"https://www.youtube.com/post/{post.post_id}#edit-{number}-{post_edits.version(post_edits.parts(post, KEY))}"
 
 
-def test_an_edit_goes_only_to_destinations_that_list_it_and_shows_no_content(wired, tmp_path, caplog, monkeypatch):
+def test_an_edit_goes_to_every_destination_taking_it_and_shows_no_content(wired, tmp_path, caplog, monkeypatch):
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
     _seeded(wired, tmp_path, _member())
     edited = _member(text="書き直した" + SECRET, age=MARK)
@@ -87,15 +94,15 @@ def test_an_edit_goes_only_to_destinations_that_list_it_and_shows_no_content(wir
         assert not _sent()  # seen once: confirmed by the next run (a passing glitch is never sent)
         notifier.run(wired, role="primary")
     sent = _sent()
-    assert [c for c, _ in sent] == [OWN]  # never main ("1"), never a destination without the kind
-    payload = sent[0][1]
-    embed = payload["embeds"][0]
-    assert embed["url"] == _link(edited, 1)
-    assert embed["fields"] == [{"name": "変わったところ", "value": "本文", "inline": False}]
-    assert SECRET not in str(payload) and payload["allowed_mentions"] == {"parse": []}
+    assert [c for c, _ in sent] == TAKERS  # main and the friends' servers too, never one leaving it out
+    for _, payload in sent:
+        embed = payload["embeds"][0]
+        assert embed["url"] == _link(edited, 1)
+        assert embed["fields"] == [{"name": "変わったところ", "value": "本文", "inline": False}]
+        assert SECRET not in str(payload) and payload["allowed_mentions"] == {"parse": []}
     assert "UgkxMEMBER1" not in caplog.text and SECRET not in caplog.text
     _runs(wired)
-    assert len(_sent()) == 1  # announced once
+    assert len(_sent()) == len(TAKERS)  # announced once
 
 
 def test_the_shared_state_holds_keyed_hashes_only(wired, tmp_path):
@@ -113,15 +120,16 @@ def test_every_later_edit_is_announced_and_going_back_to_an_earlier_version_too(
     for post in (second, replace(first, published_text=MARK), second):
         _view(post)
         _runs(wired)
-    links = [p["embeds"][0]["url"] for _, p in _sent()]
-    assert links == [_link(second, 1), _link(first, 2), _link(second, 3)]
+    links = [_link(second, 1), _link(first, 2), _link(second, 3)]
+    for channel in TAKERS:
+        assert [p["embeds"][0]["url"] for p in _sent_to(channel)] == links
 
 
 def test_which_part_changed_is_named(wired, tmp_path):
     _seeded(wired, tmp_path, _member(image_url="https://yt3.ggpht.com/abc=s640"))
     _view(_member(image_url="https://yt3.ggpht.com/def=s640", age=MARK))
     _runs(wired)
-    assert [p["embeds"][0]["fields"][0]["value"] for _, p in _sent()] == ["画像"]
+    assert [p["embeds"][0]["fields"][0]["value"] for _, p in _sent()] == ["画像"] * len(TAKERS)
 
 
 def test_the_same_image_at_another_size_or_host_is_no_edit(wired, tmp_path):
@@ -162,52 +170,71 @@ def test_a_new_post_already_marked_edited_is_announced_as_new_only(wired, tmp_pa
     _seeded(wired, tmp_path, _member())
     _view(_member("UgkxBRANDNEW", age="1 分前（編集済み）"), _member())
     _runs(wired)
-    assert not _sent() and [c for c, _ in _sent(render.HEADLINES["member_post"])] == ["1", FRIEND, OWN]
+    assert not _sent() and [c for c, _ in _sent(render.HEADLINES["member_post"])] == [MAIN, FRIEND, OLD, OWN]
 
 
-class FailsOwn(Remembering):
-    status = None  # HTTP status the own server answers with (None: works)
+class Failing(Remembering):
+    status = None  # HTTP status the channels in `channels` answer with (None: they work)
+    channels = set(TAKERS)
 
     def send(self, channel_id, payload, files=None):
-        if channel_id == OWN and FailsOwn.status:
-            raise DiscordError(f"POST -> HTTP {FailsOwn.status}", status=FailsOwn.status)
+        if channel_id in Failing.channels and Failing.status:
+            raise DiscordError(f"POST -> HTTP {Failing.status}", status=Failing.status)
         return super().send(channel_id, payload, files)
 
 
-def test_an_edit_that_reached_no_destination_is_announced_next_run(wired, tmp_path, monkeypatch):
-    monkeypatch.setattr(notifier, "DiscordClient", FailsOwn)
-    FailsOwn.status = None
+@pytest.fixture
+def failing(monkeypatch):
+    monkeypatch.setattr(notifier, "DiscordClient", Failing)
+    Failing.status, Failing.channels = None, set(TAKERS)
+    return Failing
+
+
+def test_an_edit_that_reached_no_destination_is_announced_next_run(wired, tmp_path, failing):
     _seeded(wired, tmp_path, _member())
-    FailsOwn.status = 503
+    failing.status = 503
     _view(_member(text="新しい", age=MARK))
     assert _runs(wired) == [0, 1]  # the second run found it confirmed and could not deliver it
     assert not _sent() and _state(tmp_path)["post_edits"]["UgkxMEMBER1"].get("next")
-    FailsOwn.status = None
+    failing.status = None
     _runs(wired)
-    assert [c for c, _ in _sent()] == [OWN]
+    assert [c for c, _ in _sent()] == TAKERS
     assert "next" not in _state(tmp_path)["post_edits"]["UgkxMEMBER1"]
 
 
-def test_an_edit_waiting_for_delivery_is_not_lost_to_the_many_at_once_rule(wired, tmp_path, monkeypatch):
-    monkeypatch.setattr(notifier, "DiscordClient", FailsOwn)
-    FailsOwn.status = None
+def test_an_edit_one_server_missed_is_resent_there_only(wired, tmp_path, failing, caplog):
+    _seeded(wired, tmp_path, _member())
+    failing.status, failing.channels = 503, {FRIEND}
+    _view(_member(text="新しい", age=MARK))
+    _runs(wired)
+    assert [c for c, _ in _sent()] == [MAIN, OWN]
+    entry = _state(tmp_path)["post_edits"]["UgkxMEMBER1"]
+    assert "next" not in entry and entry["n"] == 1  # delivered somewhere: settled, not found again
+    failing.status = None
+    with caplog.at_level(logging.INFO):
+        _runs(wired)
+    assert [c for c, _ in _sent()] == [MAIN, OWN, FRIEND]  # the friend's server got it, nobody twice
+    assert all(p["embeds"][0]["url"] == _link(_member(text="新しい", age=MARK), 1) for _, p in _sent())
+    assert "UgkxMEMBER1" not in caplog.text
+
+
+def test_an_edit_waiting_for_delivery_is_not_lost_to_the_many_at_once_rule(wired, tmp_path, failing):
     ids = [f"UgkxMEMBER{i}" for i in range(3)]
     _seeded(wired, tmp_path, *[_member(i) for i in ids])
-    FailsOwn.status = 503
-    for n in range(1, 4):  # one edit after another while the own server is down
+    failing.status = 503
+    for n in range(1, 4):  # one edit after another while every server is unreachable
         _view(*[_member(i, text="新" + SECRET if k < n else SECRET, age=MARK if k < n else "1 日前")
                 for k, i in enumerate(ids)])
         _runs(wired)
-    FailsOwn.status = None
+    failing.status = None
     _runs(wired)
-    assert sorted(p["embeds"][0]["url"].split("#")[0][-11:] for _, p in _sent()) == ids
+    for channel in TAKERS:
+        assert sorted(p["embeds"][0]["url"].split("#")[0][-11:] for p in _sent_to(channel)) == ids
 
 
-def test_an_undeliverable_edit_is_given_up_after_max_age(wired, tmp_path, monkeypatch):
-    monkeypatch.setattr(notifier, "DiscordClient", FailsOwn)
-    FailsOwn.status = None
+def test_an_undeliverable_edit_is_given_up_after_max_age(wired, tmp_path, failing):
     _seeded(wired, tmp_path, _member())
-    FailsOwn.status = 403  # e.g. the bot was removed from the own server
+    failing.status = 403  # e.g. the bot lost access everywhere
     _view(_member(text="新しい", age=MARK))
     assert _runs(wired) == [0, 1]
     store = FileStateStore(tmp_path / "state.json")
@@ -218,9 +245,12 @@ def test_an_undeliverable_edit_is_given_up_after_max_age(wired, tmp_path, monkey
     assert "next" not in _state(tmp_path)["post_edits"]["UgkxMEMBER1"] and not _sent()
 
 
-def test_an_edit_no_destination_takes_is_settled_silently(wired, tmp_path):
+def test_an_edit_no_destination_takes_is_settled_silently(wired, tmp_path, monkeypatch):
+    # Not possible today (main takes every kind), but nothing may wait forever for a taker.
+    monkeypatch.setattr(dests, "main_destination", lambda cfg: dests.Destination(
+        name=dests.MAIN, channels=dict(cfg.channel_ids), kinds=set(dests.KIND_CHOICES) - {"member_post_edit"}))
     _view(_member())
-    _runs(wired)  # only main: it never takes edits
+    _runs(wired)
     _view(_member(text="新しい", age=MARK))
     _runs(wired)
     entry = _state(tmp_path)["post_edits"]["UgkxMEMBER1"]
@@ -239,15 +269,20 @@ def test_a_stopped_bot_logs_no_members_only_post_id(wired, tmp_path, caplog, mon
     assert not _sent()
 
 
-def test_main_and_new_destinations_never_take_edits_by_default():
-    assert "member_post_edit" in dests.KIND_CHOICES
-    assert "member_post_edit" not in dests.DEFAULT_KINDS and "member_post_edit" not in dests.MAIN_KINDS
+def test_every_destination_takes_edits_unless_its_kinds_leave_them_out():
+    assert "member_post_edit" in dests.DEFAULT_KINDS and "member_post_edit" not in dests.OPT_IN_KINDS
     main = dests.Destination(name="main", channels={"default": "1"})
     stored = dests.Destination.from_dict("x", {"channels": {"default": "2"}})
-    listed = dests.Destination.from_dict("y", {"channels": {"default": "3"}, "kinds": ["member_post_edit"]})
-    assert not main.wants("member_post_edit") and not stored.wants("member_post_edit")
-    assert listed.wants("member_post_edit") and not listed.wants("member_post")
-    assert main.wants("member_post") and stored.wants("member_post")  # the old kinds are unchanged
+    saved_before = dests.Destination.from_dict("y", {"channels": {"default": "3"},
+                                                     "kinds": ["video", "member_post", "chat"]})
+    assert main.wants("member_post_edit") and stored.wants("member_post_edit")
+    assert not saved_before.wants("member_post_edit") and saved_before.wants("member_post")
+    no_member_links = dests.Destination.from_dict("w", {"channels": {"default": "5"},
+                                                        "kinds": ["post", "member_post_edit"]})
+    assert not no_member_links.wants("member_post_edit")  # an edit links to a members-only post too
+    assert main.mention_for("member_post_edit") is None  # no fallback to the members-only post's mention
+    assert dests.Destination(name="z", channels={"default": "4"}, mentions={"member_post": "<@&9>"}
+                             ).mention_for("member_post_edit") is None
 
 
 def test_merge_keeps_the_newest_hashes_and_sighting_and_prune_drops_old_entries():

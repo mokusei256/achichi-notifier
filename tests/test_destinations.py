@@ -701,3 +701,14 @@ def test_give_up_reason_says_how_many_tries_were_made(monkeypatch, wired_dests, 
     notifier.run(wired_dests, role="primary")
     lost = [a for a in _admin_messages() if "打ち切りました" in a][0]
     assert "1 回" in lost and "止まっていた" in lost
+
+
+def test_cli_says_edit_notices_need_member_post(cli_env, tmp_path, capsys):
+    assert dest_cli.cmd_add(cli_env, Args(name="big", channel="123456789012345678",
+                                          kinds="video,post,member_post_edit")) == 0
+    assert "member_post_edit は member_post も受け取る送り先にだけ" in capsys.readouterr().out
+    assert dest_cli.cmd_add(cli_env, Args(name="big", channel="123456789012345678",
+                                          kinds="video,post,member_post,member_post_edit")) == 0
+    assert "member_post も受け取る" not in capsys.readouterr().out
+    assert dest_cli.cmd_add(cli_env, Args(name="new", channel="223456789012345678")) == 0  # defaults
+    assert "member_post も受け取る" not in capsys.readouterr().out

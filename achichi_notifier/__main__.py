@@ -314,8 +314,7 @@ def main(argv: list[str] | None = None) -> int:
     for group in ("video", "short", "live", "post"):
         d_add.add_argument(f"--{group}-channel", help=f"separate channel id for {group} notifications")
     d_add.add_argument("--kinds", help=f"comma list of {','.join(dests.KIND_CHOICES)} "
-                       f"(default for a new destination: all but {','.join(dests.OPT_IN_KINDS + dests.DEST_ONLY_KINDS)}; "
-                       f"{','.join(dests.DEST_ONLY_KINDS)} goes only to destinations listing it, never to main)")
+                       f"(default for a new destination: all but {','.join(dests.OPT_IN_KINDS)})")
     for key in dests.KIND_CHOICES:
         d_add.add_argument(f"--mention-{key.replace('_', '-')}", dest=f"mention_{key}",
                            help=f"mention for {key}, e.g. '<@&ROLE_ID>' or @everyone")
