@@ -18,7 +18,7 @@ announced next run, for up to max_age; then it is only remembered.
 
 The text is also remembered line by line ("l": a keyed hash of each line that is not blank,
 with the text hash they belong to), so a notice can say which lines changed by their numbers
-only ("3 行目を書き換え"), never by their content (text_where). Blank lines are not counted.
+only ("12 行中 3 行目を書き換え"), never by their content (text_where). Blank lines are not counted.
 """
 
 from __future__ import annotations
@@ -98,14 +98,17 @@ def _rows(start: int, end: int) -> str:
 
 def text_where(old: dict, new: dict) -> str | None:
     """Where the text changed, by line numbers of the new text only (blank lines not counted),
-    e.g. "3 行目を書き換え、7〜8 行目を追加". None when either side's lines are not known."""
+    after its number of lines, e.g. "12 行中 3 行目を書き換え、7〜8 行目を追加". None when either
+    side's lines are not known."""
     a, b = _lines_of(old), _lines_of(new)
     if a is None or b is None:
         return None
     if a == b:
         return "空行・空白だけ"
     ops = [op for op in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes() if op[0] != "equal"]
-    if a and b and len(ops) == 1 and ops[0] == ("replace", 0, len(a), 0, len(b)):
+    if not b:
+        return "すべての行を削除"
+    if a and len(ops) == 1 and ops[0] == ("replace", 0, len(a), 0, len(b)):
         return "全体を書き換え"
     spans = []
     for op, a1, a2, b1, b2 in ops:
@@ -113,14 +116,12 @@ def text_where(old: dict, new: dict) -> str | None:
             spans.append(f"{_rows(b1, b2)}を追加")
         elif op == "replace":
             spans.append(f"{_rows(b1, b2)}を書き換え" + (f"（元は {a2 - a1} 行）" if a2 - a1 != b2 - b1 else ""))
-        elif not b:
-            spans.append("すべての行を削除")
         else:
             where = "先頭" if b1 == 0 else "最後" if b1 == len(b) else f"{b1} 行目のあと"
             spans.append(f"{where}の {a2 - a1} 行を削除")
     if len(spans) > MAX_SPANS:
         spans = spans[:MAX_SPANS - 1] + [f"ほか {len(spans) - MAX_SPANS + 1} か所"]
-    return "、".join(spans)
+    return f"{len(b)} 行中{' ' if spans[0][0].isdigit() else '、'}" + "、".join(spans)
 
 
 def version(hashes: dict) -> str:

@@ -13,7 +13,7 @@ from test_post_edits import (FRIEND, KEY, MAIN, MARK, OWN, SECRET, _link, _membe
 
 BEFORE = "一行目の" + SECRET + "\n\n二行目\n三行目\n四行目"
 AFTER = "一行目の" + SECRET + "\n\n二行目を直した\n三行目\n四行目\n五行目を足した"
-WHERE = "2 行目を書き換え、5 行目を追加"
+WHERE = "5 行中 2 行目を書き換え、5 行目を追加"
 
 
 def _hashes(text, post_id="UgkxMEMBER1"):
@@ -47,24 +47,24 @@ def _values():
 
 
 def test_where_the_text_changed_is_said_by_line_numbers_only():
-    assert _where("a\nb\nc", "a\nB\nc") == "2 行目を書き換え"
-    assert _where("a\nb", "a\nb\nc\nd") == "3〜4 行目を追加"
-    assert _where("a\nb\nc", "b\nc") == "先頭の 1 行を削除"
-    assert _where("a\nb\nc\nd", "a\nd") == "1 行目のあとの 2 行を削除"
-    assert _where("a\nb\nc", "a\nb") == "最後の 1 行を削除"
-    assert _where("a\nb\nc", "a\nX\nY\nc") == "2〜3 行目を書き換え（元は 1 行）"
+    assert _where("a\nb\nc", "a\nB\nc") == "3 行中 2 行目を書き換え"  # the new text's number of lines first
+    assert _where("a\nb", "a\nb\nc\nd") == "4 行中 3〜4 行目を追加"
+    assert _where("a\nb\nc", "b\nc") == "2 行中、先頭の 1 行を削除"
+    assert _where("a\nb\nc\nd", "a\nd") == "2 行中 1 行目のあとの 2 行を削除"
+    assert _where("a\nb\nc", "a\nb") == "2 行中、最後の 1 行を削除"
+    assert _where("a\nb\nc", "a\nX\nY\nc") == "4 行中 2〜3 行目を書き換え（元は 1 行）"
     assert _where("a\nb", "x\ny\nz") == "全体を書き換え"
     assert _where("a\nb", "") == "すべての行を削除"
-    assert _where("", "a") == "1 行目を追加"
-    assert _where("a\n\n\nb\nc", "a\nb\nC") == "3 行目を書き換え"  # blank lines are not counted
+    assert _where("", "a") == "1 行中 1 行目を追加"
+    assert _where("a\n\n\nb\nc", "a\nb\nC") == "3 行中 3 行目を書き換え"  # blank lines are not counted
     assert _where("a\n\nb", "  a\nb  \n\n") == "空行・空白だけ"
     spacer = "お知らせ\nㅤ\n明日20時から\n\u200b\nよろしく"  # lines that only look blank
-    assert _where(spacer, spacer.replace("20", "21")) == "2 行目を書き換え"
+    assert _where(spacer, spacer.replace("20", "21")) == "3 行中 2 行目を書き換え"
     assert _where(spacer, spacer.replace("\u200b\n", "").replace("\nㅤ\n", "\n \u2800\n")) == "空行・空白だけ"
     many = "\n".join(str(n) for n in range(1, 11))
     assert _where(many, many.replace("1\n", "x\n", 1).replace("3", "y").replace("5", "z")
                   .replace("7", "w").replace("9", "v")) == \
-        "1 行目を書き換え、3 行目を書き換え、5 行目を書き換え、ほか 2 か所"
+        "10 行中 1 行目を書き換え、3 行目を書き換え、5 行目を書き換え、ほか 2 か所"
 
 
 def test_lines_of_another_text_or_none_kept_say_nothing():
@@ -117,7 +117,7 @@ def test_the_note_comes_with_every_line_number_or_count():
     def field(where):
         return render.post_edit_payload(_member(), "https://www.youtube.com/post/x", ["本文"], None,
                                         where)["embeds"][0]["fields"][0]["value"]
-    for where in ("先頭の 2 行を削除", "最後の 1 行を削除", "2 行目のあとの 1 行を削除", "3 行目を追加"):
+    for where in ("3 行中、先頭の 2 行を削除", "3 行中 2 行目のあとの 1 行を削除", "5 行中 3 行目を追加"):
         assert field(where) == f"本文（{where}）\n{render.LINE_NOTE}"
     for where in ("全体を書き換え", "すべての行を削除", "空行・空白だけ"):
         assert field(where) == f"本文（{where}）"
