@@ -101,7 +101,7 @@ def cmd_add(cfg: Config, args) -> int:
         if not SNOWFLAKE_RE.fullmatch(value):
             raise ConfigError(f"not a Discord channel id: {value}")
     mentions = {}
-    for key in dests.KIND_CHOICES:
+    for key in dests.MENTION_KINDS:
         value = getattr(args, f"mention_{key}")
         if value:
             mentions[key] = value
@@ -153,6 +153,11 @@ def cmd_add(cfg: Config, args) -> int:
     if unlinked:
         print(f"   ※ {', '.join(unlinked)} は member_post も受け取る送り先にだけ送ります"
               "（メン限投稿へのリンクなので）。この送り先には届きません。")
+    for extra, kind in dests.EXTRA_KINDS.items():
+        if extra in saved.kinds and (kind not in saved.kinds
+                                     or kind in dests.NEEDS_MEMBER_POST and "member_post" not in saved.kinds):
+            print(f"   ※ {extra} は {kind} の通知に付ける詳しい情報です。この送り先は {kind} を"
+                  "受け取らないので、何も変わりません。")
     if not saved.enabled:
         print(f"⚠️  [!!] この送り先は停止中です。送るには: uv run python -m achichi_notifier dest enable {name}")
     else:

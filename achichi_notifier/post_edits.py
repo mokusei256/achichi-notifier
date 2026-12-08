@@ -15,13 +15,19 @@ A post seen for the first time (a new post, every post when this runs for the fi
 after the key changed) is only remembered. The new hashes replace the announced ones once the
 notice is handled (notifier._mark_handled -> settle), so an edit that reached no destination is
 announced next run, for up to max_age; then it is only remembered.
+
+The text is also remembered line by line ("l": a keyed hash of each line that is not blank,
+with the text hash they belong to), so a notice can say which lines changed by their numbers
+only ("3 行目を書き換え"), never by their content (text_where). Blank lines are not counted.
 """
 
 from __future__ import annotations
 
+import difflib
 import hashlib
 import hmac
 import logging
+import re
 from datetime import datetime, timedelta
 from urllib.parse import urlparse
 
@@ -33,6 +39,12 @@ log = logging.getLogger(__name__)
 PARTS = {"t": "本文", "i": "画像", "p": "アンケート", "v": "添付動画"}
 EDITED_MARKS = ("編集済み", "(edited)")
 MASS_COUNT = 3  # posts changing in one run: taken for a page change, not announced
+MAX_LINES = 400  # a longer text is not kept line by line (its notices say 本文 only)
+MAX_SPANS = 4  # changed places named in a notice; more are counted ("ほか 2 か所")
+# Invisible characters posters use to make a line look blank (zero width space / joiners, word
+# joiner, BOM, Hangul fillers, Braille blank, soft hyphen): such a line counts as blank too.
+_BLANK = r"[\s\u200b\u200c\u200d\u2060\ufeff\u3164\u115f\u1160\uffa0\u2800\u00ad]+"
+_EDGES = re.compile(f"^{_BLANK}|{_BLANK}$")  # what a line starts or ends with that shows nothing
 KEY_LABEL = b"achichi-notifier post_edits v1"
 
 
@@ -59,6 +71,58 @@ def parts(post: Post, key: bytes) -> dict[str, str]:
             for name, value in values.items()}
 
 
+def line_hashes(post: Post, key: bytes, text_hash: str) -> dict | None:
+    """Keyed short hashes of the text's lines that are not blank, in order, with the hash of the
+    text they belong to (a copy left behind by a runner that does not keep them is never used).
+    None for a text too long to be worth keeping line by line."""
+    rows = [row for line in post.text.splitlines() if (row := _EDGES.sub("", line))]
+    if len(rows) > MAX_LINES:
+        return None
+    return {"t": text_hash,
+            "h": [hmac.new(key, f"{post.post_id}|line|{row}".encode(), hashlib.sha256).hexdigest()[:8]
+                  for row in rows]}
+
+
+def _lines_of(hashes: dict) -> list[str] | None:
+    lines = hashes.get("l")
+    if (isinstance(lines, dict) and lines.get("t") == hashes.get("t") and isinstance(lines.get("h"), list)
+            and all(isinstance(h, str) for h in lines["h"])):
+        return lines["h"]
+    return None
+
+
+def _rows(start: int, end: int) -> str:
+    """Lines start+1..end of the new text (1-based)."""
+    return f"{start + 1} 行目" if end - start == 1 else f"{start + 1}〜{end} 行目"
+
+
+def text_where(old: dict, new: dict) -> str | None:
+    """Where the text changed, by line numbers of the new text only (blank lines not counted),
+    e.g. "3 行目を書き換え、7〜8 行目を追加". None when either side's lines are not known."""
+    a, b = _lines_of(old), _lines_of(new)
+    if a is None or b is None:
+        return None
+    if a == b:
+        return "空行・空白だけ"
+    ops = [op for op in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes() if op[0] != "equal"]
+    if a and b and len(ops) == 1 and ops[0] == ("replace", 0, len(a), 0, len(b)):
+        return "全体を書き換え"
+    spans = []
+    for op, a1, a2, b1, b2 in ops:
+        if op == "insert":
+            spans.append(f"{_rows(b1, b2)}を追加")
+        elif op == "replace":
+            spans.append(f"{_rows(b1, b2)}を書き換え" + (f"（元は {a2 - a1} 行）" if a2 - a1 != b2 - b1 else ""))
+        elif not b:
+            spans.append("すべての行を削除")
+        else:
+            where = "先頭" if b1 == 0 else "最後" if b1 == len(b) else f"{b1} 行目のあと"
+            spans.append(f"{where}の {a2 - a1} 行を削除")
+    if len(spans) > MAX_SPANS:
+        spans = spans[:MAX_SPANS - 1] + [f"ほか {len(spans) - MAX_SPANS + 1} か所"]
+    return "、".join(spans)
+
+
 def version(hashes: dict) -> str:
     """One short id for a set of part hashes."""
     return hashlib.sha256("|".join(str(hashes.get(k) or "") for k in PARTS).encode()).hexdigest()[:10]
@@ -80,15 +144,17 @@ def changed_parts(old: dict, new: dict) -> list[str]:
 
 
 def _remember(entry: dict, new: dict, stamp: str) -> None:
+    entry.pop("l", None)  # never the lines of the text before
     entry.update(new, at=stamp)
     for name in ("cand", "next", "found"):
         entry.pop(name, None)
 
 
 def watch(state: State, posts: list[Post], now: datetime, key: bytes,
-          max_age: timedelta = timedelta(hours=72)) -> list[tuple[Post, dict, list[str], int]]:
+          max_age: timedelta = timedelta(hours=72)) -> list[tuple[Post, dict, list[str], int, str | None]]:
     """Remember the members-only posts of this run's member view; return (post, new hashes,
-    changed part labels, the edit's number) for each edit to announce."""
+    changed part labels, the edit's number, where the text changed or None: text_where) for each
+    edit to announce."""
     stamp = now.replace(microsecond=0).isoformat()
     kid = key_id(key)
     carried = []  # edits found before and not delivered yet
@@ -99,6 +165,8 @@ def watch(state: State, posts: list[Post], now: datetime, key: bytes,
         if not post.text and not post.image_url and not post.poll_choices and not post.video_id:
             continue  # a locked teaser (no content in this view): nothing to compare
         new = parts(post, key)
+        if (lines := line_hashes(post, key, new["t"])) is not None:
+            new["l"] = lines
         entry = state.post_edits.get(post.post_id)
         if entry is None or entry.get("k") != kid:
             number = as_int(entry.get("n")) if entry else 0
@@ -109,6 +177,10 @@ def watch(state: State, posts: list[Post], now: datetime, key: bytes,
         if version(entry) == ver:
             for name in ("cand", "next", "found"):
                 entry.pop(name, None)  # back to the announced version: nothing is due
+            # The announced text's lines (a post remembered before they were kept gets them now).
+            entry.pop("l", None)
+            if "l" in new:
+                entry["l"] = new["l"]
             continue
         pending = entry.get("next")
         if isinstance(pending, dict) and version(pending) == ver:
@@ -141,8 +213,12 @@ def watch(state: State, posts: list[Post], now: datetime, key: bytes,
         entry["next"] = new
         entry["found"] = stamp
         entry.pop("cand", None)
-    return [(post, new, changed_parts(entry, new), as_int(entry.get("n")) + 1)
-            for post, entry, new in carried + confirmed]
+    edits = []
+    for post, entry, new in carried + confirmed:
+        labels = changed_parts(entry, new)
+        where = text_where(entry, new) if PARTS["t"] in labels else None
+        edits.append((post, new, labels, as_int(entry.get("n")) + 1, where))
+    return edits
 
 
 def settle(state: State, item_id: str, stamp: str) -> None:

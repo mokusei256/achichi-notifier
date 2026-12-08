@@ -71,6 +71,10 @@ class Notification:
     payload: dict
     files: list = field(default_factory=list)  # (name, bytes) uploaded with the payload
     retry_payload: dict | None = None  # filed for per-destination retries (they carry no files)
+    # The payload with an extra detail (destinations.EXTRA_KINDS), for the channels of the
+    # destinations whose --kinds list `extra`; every other channel gets `payload`.
+    extra: str | None = None
+    extra_payload: dict | None = None
 
     @property
     def group(self) -> str:
@@ -645,16 +649,18 @@ class Notifier:
         ))
 
     def _queue_post_edit(self, result: CollectResult, post: Post, new: dict, changed: list[str],
-                         number: int, index: int) -> None:
+                         number: int, where: str | None, index: int) -> None:
         item_id = post_edits.notice_id(post.post_id, number, new)
         post = replace(post, members_only=True)
+        # The fragment tells this edit's notice apart from the post's and the other edits'
+        # for the "already posted?" check.
+        url = f"{post.url}#edit-{item_id.partition('@')[2]}"
         result.queue(Notification(
             kind="member_post_edit", item_type="post_edit", item_id=item_id,
             sort_key=self._post_sort_key(post, index),
-            # The fragment tells this edit's notice apart from the post's and the other edits'
-            # for the "already posted?" check.
-            payload=render.post_edit_payload(post, f"{post.url}#edit-{item_id.partition('@')[2]}",
-                                             changed, result.meta),
+            payload=render.post_edit_payload(post, url, changed, result.meta),
+            extra="edit_lines" if where else None,
+            extra_payload=render.post_edit_payload(post, url, changed, result.meta, where) if where else None,
         ))
 
     def _process_public(self, state: State, result: CollectResult, page: PostsPage,
@@ -699,8 +705,8 @@ class Notifier:
         # Edits are watched from the first member view on (every post found is only remembered).
         edits = post_edits.watch(state, badge + by_comparison, self.now, self.edit_key, self.max_age)
         self._archive_member_posts(badge + by_comparison)
-        for index, (post, new, changed, number) in enumerate(edits):
-            self._queue_post_edit(result, post, new, changed, number, index)
+        for index, (post, new, changed, number, where) in enumerate(edits):
+            self._queue_post_edit(result, post, new, changed, number, where, index)
         if member_page.locked_without_id:
             log.warning("%d locked members-only post(s) had no recognizable id and were skipped",
                         member_page.locked_without_id)
@@ -1065,11 +1071,26 @@ def _targets_by_channel(targets_all, kind: str) -> dict[str, tuple]:
     return out
 
 
+def _extra_channels(targets_all, extra: str | None, kind: str) -> set[str]:
+    """The channels whose notices of `kind` carry the extra detail `extra`, as the settings are
+    now: those where every destination taking `kind` lists it (one message goes to a channel, so
+    a channel shared with a destination that does not list it gets the notice without it)."""
+    if not extra:
+        return set()
+    takers: dict[str, list] = {}
+    for dest in targets_all:
+        if dest.wants(kind) and (channel := dest.channel_for(kind)):
+            takers.setdefault(channel, []).append(dest)
+    return {channel for channel, dests_here in takers.items()
+            if all(dest.shows(extra, kind) for dest in dests_here)}
+
+
 def _retry_undelivered(state: State, discord: DiscordClient, recent, targets_all=()) -> int:
     """Re-send notifications that missed one channel because of temporary trouble.
     Uses the settings as they are now: if no destination takes this kind on this channel any
-    more (kinds changed, channel moved, disabled, removed) the retry is dropped, and the mention
-    is the one configured now (combined when destinations share the channel)."""
+    more (kinds changed, channel moved, disabled, removed) the retry is dropped, the mention is
+    the one configured now (combined when destinations share the channel), and so is whether
+    the channel gets an extra detail (destinations.EXTRA_KINDS)."""
     sent = 0
     now = datetime.now(timezone.utc)
     for entry in state.undelivered.values():
@@ -1088,6 +1109,9 @@ def _retry_undelivered(state: State, discord: DiscordClient, recent, targets_all
             continue
         dest, mention = current
         entry["dest"] = dest.name  # who takes this channel now (for the #管理 report)
+        extra_payload = entry.get("extra_payload")
+        if isinstance(extra_payload, dict) and channel in _extra_channels(targets_all, entry.get("extra"), kind):
+            payload = extra_payload  # the detail only if this channel still gets it
         headline = _guard_headline(kind)
         if recent is not None and recent.contains(channel, url, headline):
             entry["done"] = now_iso()  # an earlier try did reach Discord after all
@@ -1323,8 +1347,10 @@ def run(cfg: Config, role: str = "primary", dry_run: bool = False) -> int:
             continue
         sent_or_present = 0
         temporary: list[tuple[str, str, dict, DiscordError]] = []
+        extra_channels = _extra_channels(targets_all, note.extra, note.kind) if note.extra_payload else set()
         for channel, (dest, mention) in targets.items():
-            payload = render.apply_mention(note.payload, mention)
+            base = note.extra_payload if channel in extra_channels else note.payload
+            payload = render.apply_mention(base, mention)
             if dry_run:
                 print(f"--- [dry-run] {note.kind} -> {dest.name} channel {channel}")
                 print(json.dumps(payload, ensure_ascii=False, indent=2))
@@ -1373,6 +1399,8 @@ def run(cfg: Config, role: str = "primary", dry_run: bool = False) -> int:
                 "kind": note.kind,
                 "item_type": note.item_type,
                 "first": now_iso(), "tries": 1, "done": None, "lost": None, "reported": None,
+                # The retry decides by the settings then whether this channel gets the detail.
+                **({"extra": note.extra, "extra_payload": note.extra_payload} if note.extra_payload else {}),
             }
             record_failure(name, "temporary", f"{channel}: {exc}", note.url)
         _mark_handled(state, note)

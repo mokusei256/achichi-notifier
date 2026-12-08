@@ -319,8 +319,10 @@ def main(argv: list[str] | None = None) -> int:
     for group in ("video", "short", "live", "post"):
         d_add.add_argument(f"--{group}-channel", help=f"separate channel id for {group} notifications")
     d_add.add_argument("--kinds", help=f"comma list of {','.join(dests.KIND_CHOICES)} "
-                       f"(default for a new destination: all but {','.join(dests.OPT_IN_KINDS)})")
-    for key in dests.KIND_CHOICES:
+                       f"(default for a new destination: all but "
+                       f"{','.join((*dests.OPT_IN_KINDS, *dests.EXTRA_KINDS))}; "
+                       f"edit_lines adds line numbers to member_post_edit notices)")
+    for key in dests.MENTION_KINDS:
         d_add.add_argument(f"--mention-{key.replace('_', '-')}", dest=f"mention_{key}",
                            help=f"mention for {key}, e.g. '<@&ROLE_ID>' or @everyone")
     d_add.add_argument("--clear-mentions", action="store_true",

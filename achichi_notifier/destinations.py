@@ -20,10 +20,17 @@ MAIN = "main"
 # members-only post (see post_edits.py). Every destination takes them by default, like the other
 # kinds. The opt-in kind goes to the .env destination ("main") only, unless a `dest add`
 # destination lists it in --kinds: collab = start notices of `watch` streams on other channels.
+# The extras are no notifications of their own but more detail in another kind's notices, only
+# for a `dest add` destination whose --kinds lists them (never main, never by default, while
+# they are tried out on the owner's own server): edit_lines = in member_post_edit notices, which
+# lines of the text changed, by their numbers only (post_edits.text_where).
 KIND_CHOICES = ("video", "short", "live", "post", "member_post", "collab", "thumbnail", "title", "chat",
-                "member_post_edit")
+                "member_post_edit", "edit_lines")
 OPT_IN_KINDS = ("collab",)
-DEFAULT_KINDS = tuple(k for k in KIND_CHOICES if k not in OPT_IN_KINDS)
+EXTRA_KINDS = {"edit_lines": "member_post_edit"}  # extra -> the kind whose notices carry it
+DEFAULT_KINDS = tuple(k for k in KIND_CHOICES if k not in OPT_IN_KINDS and k not in EXTRA_KINDS)
+MAIN_KINDS = tuple(k for k in KIND_CHOICES if k not in EXTRA_KINDS)
+MENTION_KINDS = MAIN_KINDS  # an extra sends nothing of its own, so it has no mention
 # Kinds that link to a members-only post besides member_post itself: a destination leaving
 # member_post out (no members-only links on that server) gets none of them either.
 NEEDS_MEMBER_POST = ("member_post_edit",)
@@ -42,7 +49,7 @@ class Destination:
     name: str
     channels: dict[str, str]  # "default" and/or video/short/live/post -> channel id
     mentions: dict[str, str] = field(default_factory=dict)  # kind key -> mention text
-    kinds: set[str] = field(default_factory=lambda: set(KIND_CHOICES))  # main: every kind
+    kinds: set[str] = field(default_factory=lambda: set(MAIN_KINDS))  # main: every kind, no extra
     enabled: bool = True
 
     def wants(self, kind: str) -> bool:
@@ -50,6 +57,10 @@ class Destination:
         if key in NEEDS_MEMBER_POST and "member_post" not in self.kinds:
             return False
         return self.enabled and key in self.kinds
+
+    def shows(self, extra: str, kind: str) -> bool:
+        """Whether this destination's notices of `kind` carry the extra detail `extra`."""
+        return EXTRA_KINDS.get(extra) == kind_key(kind) and extra in self.kinds and self.wants(kind)
 
     def channel_for(self, kind: str) -> str | None:
         group = render.GROUPS[kind]

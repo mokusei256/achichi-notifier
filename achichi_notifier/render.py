@@ -167,10 +167,15 @@ def post_payload(post: Post, meta: ChannelMeta | None, mention: str | None) -> d
     }
 
 
-def post_edit_payload(post: Post, url: str, changed: list[str], meta: ChannelMeta | None) -> dict:
+LINE_NOTE = "※ 行は空行を除いて数えています。"
+
+
+def post_edit_payload(post: Post, url: str, changed: list[str], meta: ChannelMeta | None,
+                      text_where: str | None = None) -> dict:
     """An edit of a members-only post: link-only like the post itself (never its text, images,
-    poll choices or attachments), with which parts changed. `url` is the post link with a
-    fragment naming this version, so the "already posted?" check tells edits apart."""
+    poll choices or attachments), with which parts changed and, given text_where
+    (post_edits.text_where), which lines of the text by their numbers only. `url` is the post
+    link with a fragment naming this version, so the "already posted?" check tells edits apart."""
     footer = "YouTube・投稿" + (f"・{post.published_text}" if post.published_text else "")
     embed: dict = {
         "title": "🔒 メンバー限定の投稿",
@@ -181,7 +186,11 @@ def post_edit_payload(post: Post, url: str, changed: list[str], meta: ChannelMet
         "footer": {"text": footer},
     }
     if changed:
-        embed["fields"] = [{"name": "変わったところ", "value": "・".join(changed), "inline": False}]
+        value = "・".join(f"{label}（{text_where}）" if text_where and label == "本文" else label
+                         for label in changed)
+        if text_where and any(ch.isdigit() for ch in text_where):  # a line number or count
+            value += "\n" + LINE_NOTE
+        embed["fields"] = [{"name": "変わったところ", "value": value, "inline": False}]
     if author := _author(meta):
         embed["author"] = author
     return {
