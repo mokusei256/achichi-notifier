@@ -15,7 +15,7 @@ from functools import lru_cache
 from . import chat as chat_watch
 from . import control
 from . import destinations as dests
-from . import post_edits
+from . import post_archive, post_edits
 from . import render
 from .config import Config, ConfigError
 from .discord_api import DiscordClient, DiscordError, mark_preview
@@ -681,11 +681,24 @@ class Notifier:
                 log.info("new post %s", post.post_id)  # public post; never log any post text
             self._queue_post(result, post, kind, index)
 
+    def _archive_member_posts(self, posts: list[Post]) -> None:
+        """This runner's local copy of the members-only posts (post_archive.py): only where a
+        file is configured, never in GitHub Actions, and a failure never stops the run (nothing
+        about the content is logged)."""
+        path = self.cfg.post_archive_file
+        if path is None or _in_github():
+            return
+        try:
+            post_archive.record(path, posts, self.now, self.edit_key)
+        except Exception as exc:  # noqa: BLE001 - an extra the run must never depend on
+            log.warning("could not update the local members-only post archive (%s)", type(exc).__name__)
+
     def _process_members(self, state: State, result: CollectResult, member_page: PostsPage,
                          public_page: PostsPage | None) -> None:
         badge, by_comparison = classify_member_posts(member_page, public_page)
         # Edits are watched from the first member view on (every post found is only remembered).
         edits = post_edits.watch(state, badge + by_comparison, self.now, self.edit_key, self.max_age)
+        self._archive_member_posts(badge + by_comparison)
         for index, (post, new, changed, number) in enumerate(edits):
             self._queue_post_edit(result, post, new, changed, number, index)
         if member_page.locked_without_id:

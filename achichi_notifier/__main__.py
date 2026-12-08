@@ -305,6 +305,11 @@ def main(argv: list[str] | None = None) -> int:
 
     from . import destinations as dests
 
+    p_edits = sub.add_parser("post-edits", help="show what changed in members-only posts, from this PC's "
+                                                 "local copy (prints their content; never sent to Discord)")
+    p_edits.add_argument("post", nargs="?", help="the post's link, an edit notice's link or the post id "
+                                                 "(none: list the posts that changed)")
+
     p_dest = sub.add_parser("dest", help="manage notification destinations (other Discord servers)")
     dsub = p_dest.add_subparsers(dest="dest_command", required=True)
     dsub.add_parser("list", help="show all destinations")
@@ -338,6 +343,9 @@ def main(argv: list[str] | None = None) -> int:
     load_dotenv(Path(args.env_file))
     # Thumbnails kept for "before / after" notices: next to the .env (the app folder).
     os.environ.setdefault("THUMB_DIR", str(Path(args.env_file).expanduser().resolve().parent / "thumbs"))
+    # The local copy of the members-only posts (post_archive.py): next to the .env as well.
+    os.environ.setdefault("POST_ARCHIVE_FILE", str(Path(args.env_file).expanduser().resolve().parent
+                                                   / "member_post_versions.json"))
     if getattr(args, "state_file", None):
         os.environ["STATE_BACKEND"] = "file"
         os.environ["STATE_FILE"] = args.state_file
@@ -368,6 +376,12 @@ def main(argv: list[str] | None = None) -> int:
                 return dest_cli.cmd_check(cfg, args.name, args.send_test)
         if args.command == "check":
             return _check(cfg)
+        if args.command == "post-edits":
+            from . import post_archive
+            if not cfg.post_archive_file:
+                print("POST_ARCHIVE_FILE が設定されていません。")
+                return 1
+            return post_archive.show(cfg.post_archive_file, args.post)
         if args.command == "watch":
             from . import watch_cli
             if args.remove:

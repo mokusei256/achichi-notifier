@@ -122,6 +122,9 @@ class Config:
     # Where this runner keeps the current thumbnail of each video (the "before" image of a
     # thumbnail change notice). None: notices show the new thumbnail only.
     thumb_dir: Path | None = None
+    # Where this runner keeps its local copy of the members-only posts (post_archive.py), for
+    # `post-edits`. None: no copy is kept.
+    post_archive_file: Path | None = None
 
     @classmethod
     def from_env(cls) -> Config:
@@ -176,6 +179,7 @@ class Config:
             refresh_seconds=_env_number("FIREFOX_REFRESH_SECONDS", 150),
             exclude_live_titles=exclude,
             thumb_dir=_env_path("THUMB_DIR"),
+            post_archive_file=_env_path("POST_ARCHIVE_FILE"),
         )
 
     @property
