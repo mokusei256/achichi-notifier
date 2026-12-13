@@ -16,6 +16,14 @@ Shared state (State.thumbs): video_id -> {
     thumbnails, tab, title, listed: last time a listing showed it, checked}.
 Local, per runner (cfg.thumb_dir): the images of versions v and seen, for the "before" side of a
 notice (a runner without it sends the new image alone).
+
+A stream EXCLUDE_LIVE_TITLES leaves out (a free chat slot) gets no thumbnail notice, like its
+stream notices. The channel keeps its weekly schedule there, though, so a change of that
+thumbnail is announced as a "schedule" notice instead (the new image alone, large). A free chat
+slot that appears while the bot is running is "fresh" until its first schedule notice is
+handled (for up to max_age): its first thumbnail of its own is announced too, also one set
+before its first look (a cached copy can hide it) — the baseline version is "first" and v starts
+at 0 so that it is due (v goes back to "first" if the slot stops being a fresh free chat first).
 """
 
 from __future__ import annotations
@@ -93,17 +101,32 @@ def tab_of(ref: VideoRef) -> str | None:
     return None  # RSS only: a tab lists it soon
 
 
+def current_thumb(yt, video_id: str, now: datetime) -> tuple[int, bytes, str]:
+    """The current thumbnail: (version, image, file name), never an old copy from a cache. A
+    minute count as the version is always older than any real one, so the current image comes
+    back, and a new cache key every minute. Version 0 (a frame YouTube picked) is newer than no
+    number: the plain URL."""
+    buster = int(now.timestamp()) // 60 % 0xFFFFF + 1
+    try:
+        return yt.thumb_image(video_id, buster)
+    except ThumbUnreachable:
+        raise
+    except YouTubeError:
+        return yt.thumb_image(video_id, None)
+
+
 def watch_url(video_id: str, tab: str | None) -> str:
     return f"{BASE}/shorts/{video_id}" if tab == "shorts" else f"{BASE}/watch?v={video_id}"
 
 
-def notice_url(video_id: str, tab: str | None, version: int) -> str:
+def notice_url(video_id: str, tab: str | None, version: int, what: str = "thumbnail") -> str:
     """The notice's link. The fragment makes it differ from the video's own notices and from
-    other changes of the same thumbnail, for the "already posted?" check."""
-    return f"{watch_url(video_id, tab)}#thumbnail-{version:x}"
+    other changes of the same thumbnail, for the "already posted?" check (what: "thumbnail", or
+    "schedule" for a free chat slot's)."""
+    return f"{watch_url(video_id, tab)}#{what}-{version:x}"
 
 
-_NOTICE_URL = re.compile(r"(?:[?&]v=|/shorts/)([\w-]{11})#thumbnail-([0-9a-f]+)$")
+_NOTICE_URL = re.compile(r"(?:[?&]v=|/shorts/)([\w-]{11})#(?:thumbnail|schedule)-([0-9a-f]+)$")
 
 
 def superseded(url: str | None, thumbs: dict) -> bool:
@@ -165,7 +188,7 @@ class ThumbnailWatch:
             self._listed(state, video_id, tab, ref)
             self.listing.setdefault(video_id, (tab, ref))
         self._listing_health(state)
-        new = self._baselines(state, page)
+        new = self._baselines(state, page, excluded)
         self._probe(state, page, new)
         notices = self._notices(state, page, meta, excluded)
         if not self.dry_run:
@@ -205,9 +228,11 @@ class ThumbnailWatch:
         if last and self.now - last > LISTING_ALERT_AFTER:
             self._report("チャンネルの全動画の一覧を取得できていません（古い動画のサムネイルを確認できません）")
 
-    def _baselines(self, state: State, page: dict) -> set[str]:
+    def _baselines(self, state: State, page: dict, excluded: Callable[[str], bool]) -> set[str]:
         """Start tracking listed videos not tracked yet: their current version, and its image.
-        This run's first pages first (open slots first of all), then those of the full listing."""
+        This run's first pages first (open slots first of all), then those of the full listing.
+        A free chat slot new since the bot runs has its first thumbnail announced (see the module
+        docstring): it starts as due, from version 0."""
         # Never tried before those that failed (oldest failure first), so a few videos without
         # an image never hold up the rest.
         new = sorted((vid for vid, e in state.thumbs.items() if not _tracked(e)
@@ -216,20 +241,11 @@ class ThumbnailWatch:
                                       vid not in page or page[vid][1].live_hint != "upcoming", vid))
         done: set[str] = set()
         failures = 0
-        # A minute count as the version: always older than any real one, so the current image
-        # comes back, and a new cache key every minute, so no cache serves an old copy.
-        buster = int(self.now.timestamp()) // 60 % 0xFFFFF + 1
         for video_id in new[:BASELINES_PER_RUN]:
             if not self._may_ask():
                 break
             try:
-                try:
-                    version, image, _ = self.yt.thumb_image(video_id, buster)
-                except ThumbUnreachable:
-                    raise
-                except YouTubeError:
-                    # Version 0 (a frame YouTube picked) is newer than no number: the plain URL.
-                    version, image, _ = self.yt.thumb_image(video_id, None)
+                version, image, _ = current_thumb(self.yt, video_id, self.now)
             except ThumbUnreachable as exc:
                 self._unreachable(exc)
                 break
@@ -241,8 +257,14 @@ class ThumbnailWatch:
                     break
                 continue
             self._save(video_id, version, image)
-            state.thumbs[video_id].pop("tried", None)
-            state.thumbs[video_id].update(v=version, seen=version, since=self.stamp, checked=self.stamp)
+            entry = state.thumbs[video_id]
+            entry.pop("tried", None)
+            entry.update(v=version, seen=version, since=self.stamp, checked=self.stamp)
+            if (entry.get("tab") == "streams" and excluded(entry.get("title") or "")
+                    and self._new_video(state, video_id)):
+                entry.update(fresh=self.stamp, found=self.stamp)
+                if version > 0:  # a thumbnail of its own already: due from version 0
+                    entry.update(v=0, first=version)
             done.add(video_id)
         if failures >= 3 and not done:
             self._report("サムネイル画像を取得できません（i.ytimg.com の仕様変更の可能性）")
@@ -328,12 +350,27 @@ class ThumbnailWatch:
         live = state.live.get(video_id) or {}
         if live.get("done") == "started" and _after(live.get("at"), recent):
             return True
+        return self._new_video(state, video_id)
+
+    def _new_video(self, state: State, video_id: str) -> bool:
+        """First seen in the last ACTIVE_FOR, and not already there when the bot first learnt
+        the channel."""
         first = state.videos.get(video_id)
         seeded = _utc(parse_time(state.seeded.get("videos")))
-        return _after(first, recent) and (seeded is None or _after(first, seeded + RUN_SLACK))
+        return _after(first, self.now - ACTIVE_FOR) and (seeded is None or _after(first, seeded + RUN_SLACK))
 
     def _notices(self, state: State, page: dict, meta: ChannelMeta | None,
                  excluded: Callable[[str], bool]) -> list[Notice]:
+        for _, entry in state.thumbs.items():  # first: it can settle an entry (v back to "first")
+            if "fresh" not in entry and "first" not in entry:
+                continue
+            fresh = (entry.get("tab") == "streams" and excluded(entry.get("title") or "")
+                     and (t := _utc(parse_time(entry.get("fresh")))) is not None and self.now - t <= self.max_age)
+            if not fresh:  # renamed, or its first schedule never went out: an ordinary entry again
+                entry.pop("fresh", None)
+            if "first" in entry and (not fresh or as_int(entry["first"]) != as_int(entry.get("seen"))):
+                # The baseline version is the "before" again (a later change is announced as such).
+                entry["v"] = max(as_int(entry.get("v")), as_int(entry.pop("first")))
         due = [(vid, e) for vid, e in state.thumbs.items()
                if _tracked(e) and as_int(e.get("seen")) > as_int(e.get("v"))]
         recent = sum(1 for e in state.thumbs.values()
@@ -354,9 +391,11 @@ class ThumbnailWatch:
             changed = datetime.fromtimestamp(seen, timezone.utc)
             since = parse_time(entry.get("since"))
             found = parse_time(entry.get("found"))
-            quiet = (mass or since is None or changed < since  # made before tracking began
-                     or (found is not None and self.now - found > self.max_age)  # never delivered
-                     or (tab == "streams" and excluded(title)))  # like its stream notices
+            schedule = tab == "streams" and excluded(title)  # a free chat slot: no thumbnail notice
+            fresh = schedule and "fresh" in entry  # a new slot's first thumbnail of its own
+            quiet = (mass or since is None
+                     or (changed < since and not fresh)  # made before tracking began
+                     or (found is not None and self.now - found > self.max_age))  # never delivered
             if not self._may_ask():
                 break  # announced next run
             try:
@@ -368,13 +407,29 @@ class ThumbnailWatch:
                 log.info("thumbnails: could not download the new thumbnail of %s (%s)", video_id, exc)
                 if quiet:
                     entry["v"] = seen
+                    for name in ("first", "fresh"):
+                        entry.pop(name, None)
                 continue  # tried again next run
             self._save(video_id, got, after)
             if got > seen:
                 entry["seen"] = seen = got
+                if "first" in entry:  # newer than the baseline: that is the "before" again
+                    entry["v"] = v = max(v, as_int(entry.pop("first")))
             before = self._load(video_id, v)
             if quiet or before == after:  # the same picture again: nothing to show
                 entry["v"] = seen
+                for name in ("first", "fresh"):
+                    entry.pop(name, None)
+                continue
+            if schedule:
+                url = notice_url(video_id, tab, seen, "schedule")
+                notices.append(Notice(
+                    video_id=video_id, version=seen, kind="schedule", sort_key=changed,
+                    payload=render.schedule_payload(title, url, meta, changed, "attachment://schedule.jpg"),
+                    retry_payload=render.schedule_payload(title, url, meta, changed,
+                                                          f"{THUMBS}/{video_id}/{name}?v={seen:x}"),
+                    files=[("schedule.jpg", after)],
+                ))
                 continue
             hint = page[video_id][1].live_hint if video_id in page else None
             label = {"streams": "配信予定" if hint == "upcoming" else "配信", "videos": "動画",
@@ -420,7 +475,8 @@ class ThumbnailWatch:
             return None
 
     def _prune_cache(self, state: State) -> None:
-        """Keep only the images of each tracked video's versions v and seen (State.prune drops
+        """Keep only the images of each tracked video's versions v and seen, and a new free chat
+        slot's baseline ("first", the "before" if it is renamed) (State.prune drops
         the videos no listing has shown for THUMB_KEEP_DAYS when this run's state is saved)."""
         if not self.cache_dir or not self.cache_dir.is_dir():
             return
@@ -435,7 +491,8 @@ class ThumbnailWatch:
             version = int(match.group(2), 16)
             listed = parse_time(entry.get("listed")) if entry else None
             if (entry is None or (listed is not None and listed < gone)
-                    or version not in (as_int(entry.get("v")), as_int(entry.get("seen")))):
+                    or version not in (as_int(entry.get("v")), as_int(entry.get("seen")),
+                                       as_int(entry.get("first")))):
                 try:
                     path.unlink()
                 except OSError:

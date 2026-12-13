@@ -259,11 +259,15 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--max-age-hours", type=float, help="override MAX_AGE_HOURS")
 
     p_prev = sub.add_parser("preview", help="render the latest item of each type (streams: open slots "
-                                            "or live only, EXCLUDE_LIVE_TITLES skipped)")
+                                            "or live only, EXCLUDE_LIVE_TITLES skipped; the free chat "
+                                            "slot's current thumbnail as the schedule)")
     p_prev.add_argument("--send", action="store_true", help="actually post the previews")
     p_prev.add_argument("--dest", default="main", help="destination to preview for (default: main)")
     p_prev.add_argument("--force", action="store_true",
                         help="send even while a runner is on an older version (it may then skip the real notification)")
+    p_prev.add_argument("--only", help="comma list of kinds to preview (the dest add --kinds names), "
+                                       "e.g. schedule for the free chat slot's current thumbnail")
+    p_prev.add_argument("--silent", action="store_true", help="send with Discord's @silent flag (no push or sound)")
 
     sub.add_parser("check", help="gateway login + permission and YouTube checks")
 
@@ -320,8 +324,9 @@ def main(argv: list[str] | None = None) -> int:
         d_add.add_argument(f"--{group}-channel", help=f"separate channel id for {group} notifications")
     d_add.add_argument("--kinds", help=f"comma list of {','.join(dests.KIND_CHOICES)} "
                        f"(default for a new destination: all but "
-                       f"{','.join((*dests.OPT_IN_KINDS, *dests.EXTRA_KINDS))}; "
-                       f"edit_lines adds line numbers to member_post_edit notices)")
+                       f"{','.join((*dests.OPT_IN_KINDS, *dests.EXTRA_KINDS, *dests.TRIAL_KINDS))}; "
+                       f"edit_lines adds line numbers to member_post_edit notices; "
+                       f"schedule = the free chat slot's thumbnail, the weekly schedule)")
     for key in dests.MENTION_KINDS:
         d_add.add_argument(f"--mention-{key.replace('_', '-')}", dest=f"mention_{key}",
                            help=f"mention for {key}, e.g. '<@&ROLE_ID>' or @everyone")
@@ -361,7 +366,9 @@ def main(argv: list[str] | None = None) -> int:
             return run(cfg, role=args.role, dry_run=args.dry_run)
         if args.command == "preview":
             from .notifier import preview
-            return preview(cfg, send=args.send, dest_name=args.dest, force=args.force)
+            only = {k.strip() for k in args.only.split(",") if k.strip()} if args.only else None
+            return preview(cfg, send=args.send, dest_name=args.dest, force=args.force, only=only,
+                           silent=args.silent)
         if args.command == "refresh-browser":
             return _refresh_browser(cfg, args.dwell, args.url)
         if args.command == "dest":

@@ -18,10 +18,11 @@ from . import destinations as dests
 from . import post_archive, post_edits
 from . import render
 from .config import Config, ConfigError
-from .discord_api import DiscordClient, DiscordError, mark_preview
+from .discord_api import SUPPRESS_NOTIFICATIONS, DiscordClient, DiscordError, mark_preview
 from .state import (BACKLOG_PREFIX, DiscordStateStore, FileStateStore, State, as_int, bump_reg, next_reg,
                     now_iso, parse_time)
-from .thumbnails import ThumbnailWatch, superseded as thumb_superseded
+from .thumbnails import ThumbnailWatch, current_thumb, superseded as thumb_superseded
+from .thumbnails import notice_url as thumb_notice_url
 from .titles import TitleWatch, change_key
 from .titles import clean as clean_title
 from .youtube import (
@@ -249,6 +250,8 @@ def _mark_handled(state: State, note: Notification) -> None:
         if entry is not None:  # versions only grow: never announced again (State.merge_from)
             entry["v"] = max(as_int(entry.get("v")), as_int(version))
             entry["seen"] = max(as_int(entry.get("seen")), entry["v"])
+            for name in ("first", "fresh"):  # a new free chat slot's first schedule went out
+                entry.pop(name, None)
         return
     (state.videos if note.item_type == "video" else state.posts)[note.item_id] = now_iso()
     state.pending.pop(note.item_id, None)
@@ -1446,8 +1449,15 @@ def outdated_runners(state: State, feature: str, now: datetime | None = None) ->
     return old
 
 
-def preview(cfg: Config, send: bool = False, dest_name: str = dests.MAIN, force: bool = False) -> int:
-    """Render the latest item of each type regardless of state (to check formatting)."""
+def preview(cfg: Config, send: bool = False, dest_name: str = dests.MAIN, force: bool = False,
+            only: set[str] | None = None, silent: bool = False) -> int:
+    """Render the latest item of each type regardless of state (to check formatting), and the
+    free chat slot's current thumbnail as a schedule notice. only: these destination kinds
+    (destinations.KIND_CHOICES) alone; silent: sent with Discord's @silent flag (no push or
+    sound)."""
+    unknown = (only or set()) - set(dests.KIND_CHOICES)
+    if unknown:
+        raise ConfigError(f"--only must be a comma list of {', '.join(dests.KIND_CHOICES)}")
     yt = YouTubeClient.from_config(cfg)
     notifier = Notifier(cfg, yt)
     result = CollectResult()
@@ -1455,7 +1465,7 @@ def preview(cfg: Config, send: bool = False, dest_name: str = dests.MAIN, force:
     picked: dict[str, VideoInfo] = {}
     for ref in refs:
         group = "short" if ref.is_short else ("live" if "streams" in ref.sources else "video")
-        if group in picked:
+        if group in picked or (only is not None and group not in only):
             continue
         if group == "live" and ref.live_hint not in ("upcoming", "live"):
             continue  # stream previews show an open slot or a running stream, never an old archive
@@ -1468,12 +1478,31 @@ def preview(cfg: Config, send: bool = False, dest_name: str = dests.MAIN, force:
     for info in picked.values():
         notes.append(Notification(info.kind, "video", info.video_id, notifier.now,
                                   render.video_payload(info, result.meta, None)))
-    member_page = notifier._fetch_member_page(result)
+    free_chat = next((ref for ref in refs if "streams" in ref.sources and ref.live_hint in ("upcoming", "live")
+                      and excluded_stream(cfg, "live_upcoming", ref.listed_title or ref.title)), None)
+    if only is not None and "schedule" in only and free_chat is None:
+        result.errors.append("schedule: no open free chat slot (a stream EXCLUDE_LIVE_TITLES matches) is listed")
+    if free_chat is not None and (only is None or "schedule" in only):
+        try:
+            version, image, _ = current_thumb(yt, free_chat.video_id, notifier.now)
+        except YouTubeError as exc:
+            result.errors.append(f"schedule: {exc}")
+        else:
+            changed = datetime.fromtimestamp(version, timezone.utc) if version > 0 else notifier.now
+            url = thumb_notice_url(free_chat.video_id, "streams", version, "schedule")
+            notes.append(Notification(
+                "schedule", "thumbnail", f"{free_chat.video_id}@{version}", notifier.now,
+                render.schedule_payload(free_chat.listed_title or free_chat.title or free_chat.video_id, url,
+                                        result.meta, changed, "attachment://schedule.jpg"),
+                files=[("schedule.jpg", image)]))
+    posts_wanted = only is None or bool({"post", "member_post"} & only)
+    member_page = notifier._fetch_member_page(result) if posts_wanted else None
+    public_page = None
     try:
-        public_page = yt.fetch_posts_page(member=False)
+        if posts_wanted:
+            public_page = yt.fetch_posts_page(member=False)
     except YouTubeError as exc:
         result.errors.append(f"posts: {exc}")
-        public_page = None
     if public_page is not None and not public_page.logged_in:
         result.meta = result.meta or public_page.meta
         first_public = next((p for p in public_page.posts if not p.members_only), None)
@@ -1495,6 +1524,8 @@ def preview(cfg: Config, send: bool = False, dest_name: str = dests.MAIN, force:
         log.warning("source error: %s", error)
     for problem in result.tolerated:
         log.info("source error ignored (the channel tabs covered it): %s", problem)
+    if only is not None:
+        notes = [note for note in notes if dests.kind_key(note.kind) in only]
 
     if send:
         cfg.require_discord()
@@ -1517,18 +1548,30 @@ def preview(cfg: Config, send: bool = False, dest_name: str = dests.MAIN, force:
             print(f"⏸ Bot を止めているため（{stopped}）、プレビューを送りませんでした。{control.RESUME_HINT}。")
             return 2
         dest = targets[0]
+        sent = 0
         for note in notes:
             channel = dest.channel_for(note.kind)
             if not channel or not dest.wants(note.kind):
+                if only is not None:
+                    print(f"⚠️  送り先「{dest.name}」は {dests.kind_key(note.kind)} を受け取らないので、"
+                          f"{note.kind} のプレビューは送りません。")
                 continue
             payload = render.apply_mention(note.payload, None)  # previews never ping anyone
-            # Sent exactly like the real notification (sound and push included); an invisible
-            # mark keeps the "already posted?" check from mistaking it for the real thing.
+            # Sent like the real notification (sound and push included, unless silent); an
+            # invisible mark keeps the "already posted?" check from mistaking it for the real thing.
             payload["content"] = mark_preview(payload["content"])
-            discord.send(channel, payload)
+            if silent:
+                payload["flags"] = SUPPRESS_NOTIFICATIONS
+            if note.files:
+                discord.send(channel, payload, files=note.files)
+            else:
+                discord.send(channel, payload)
+            sent += 1
             log.info("sent preview %s to %s", note.kind, dest.name)
+        if only is not None and not sent:
+            return 1  # nothing of what was asked for went out
     else:
         for note in notes:
-            print(f"--- [preview] {note.kind}")
+            print(f"--- [preview] {note.kind}" + (f" (+ {', '.join(n for n, _ in note.files)})" if note.files else ""))
             print(json.dumps(note.payload, ensure_ascii=False, indent=2))
     return 1 if result.errors and not notes else 0

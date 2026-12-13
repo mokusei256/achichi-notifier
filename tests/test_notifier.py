@@ -962,7 +962,8 @@ def test_preview_shows_no_stream_when_only_a_free_chat_is_open(tmp_path, capsys)
     ]
     out, kinds = _preview(_cfg(tmp_path), capsys)
     assert not any(k.startswith("live") for k in kinds)
-    assert "freechat001" not in out and "archive0001" not in out
+    assert "archive0001" not in out
+    assert kinds.count("schedule") == 1 and out.count("freechat001") == 1  # its thumbnail as the schedule only
     assert "video" in kinds  # the other previews are unaffected
 
 
@@ -973,8 +974,8 @@ def test_preview_finds_a_real_slot_listed_after_the_free_chat(tmp_path, capsys):
         *FakeYouTube.videos,
     ]
     out, kinds = _preview(_cfg(tmp_path), capsys)
-    assert kinds.count("live_upcoming") == 1
-    assert "slot0000001" in out and "freechat001" not in out
+    assert kinds.count("live_upcoming") == 1 and kinds.count("schedule") == 1
+    assert "slot0000001" in out and "freechat001#schedule-" in out and "watch?v=freechat001\"" not in out
 
 
 @pytest.mark.parametrize("pattern, title", [

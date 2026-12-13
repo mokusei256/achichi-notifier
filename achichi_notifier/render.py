@@ -28,6 +28,9 @@ HEADLINES = {
     # This channel's message in a live chat registered with `chat` (e.g. the free chat).
     "chat": "💬 チャット欄に書き込みがありました",
     "chat_pinned": "📌 チャット欄のメッセージが固定されました",
+    # The thumbnail of a free chat slot (a stream EXCLUDE_LIVE_TITLES leaves out), where the
+    # channel puts its weekly schedule, was changed.
+    "schedule": "📅 予定表が更新されました",
 }
 LABELS = {
     "video": "動画", "short": "ショート", "premiere": "プレミア公開",
@@ -47,15 +50,18 @@ GROUPS = {
     "thumb_live": "live", "thumb_video": "video", "thumb_short": "short",
     "chat": "live", "chat_pinned": "live",
     "title_live": "live", "title_video": "video", "title_short": "short",
+    "schedule": "live",
 }
 # Notification kinds a destination takes or leaves on their own (destinations.KIND_CHOICES);
 # every other kind goes by its GROUPS entry.
 DEST_KINDS = {"member_post": "member_post", "member_post_edit": "member_post_edit", "collab_live": "collab",
               "thumb_live": "thumbnail", "thumb_video": "thumbnail", "thumb_short": "thumbnail",
               "chat": "chat", "chat_pinned": "chat",
-              "title_live": "title", "title_video": "title", "title_short": "title"}
+              "title_live": "title", "title_video": "title", "title_short": "title",
+              "schedule": "schedule"}
 THUMB_COLOR = 0xF1C40F
 TITLE_COLOR = 0x1ABC9C
+SCHEDULE_COLOR = 0x3498DB
 CHAT_COLOR = 0x9B59B6
 CHAT_KIND_LABELS = {"chat": "チャット", "superchat": "スーパーチャット", "sticker": "スーパーステッカー",
                     "membership": "メンバーシップ"}
@@ -221,6 +227,23 @@ def thumb_payload(kind: str, title: str, url: str, label: str, meta: ChannelMeta
         embed["author"] = author
     embeds = [embed, {"url": url, "image": {"url": after}}] if before else [embed]
     return {"content": _content(kind, None), "embeds": embeds, "allowed_mentions": _allowed_mentions(None)}
+
+
+def schedule_payload(title: str, url: str, meta: ChannelMeta | None, changed: datetime, image: str) -> dict:
+    """The free chat slot's new thumbnail (the weekly schedule), large: `image` is its URL
+    (attachment://... for an uploaded file)."""
+    embed: dict = {
+        "title": _cut(title, 256),
+        "url": url,
+        "color": SCHEDULE_COLOR,
+        "description": "フリーチャット枠のサムネイル（予定表）が新しくなりました。",
+        "image": {"url": image},
+        "footer": {"text": "YouTube・フリーチャットのサムネイル"},
+        "timestamp": changed.isoformat(),
+    }
+    if author := _author(meta):
+        embed["author"] = author
+    return {"content": _content("schedule", None), "embeds": [embed], "allowed_mentions": _allowed_mentions(None)}
 
 
 def title_payload(kind: str, url: str, old: str, new: str, label: str, meta: ChannelMeta | None,

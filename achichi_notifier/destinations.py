@@ -23,14 +23,18 @@ MAIN = "main"
 # The extras are no notifications of their own but more detail in another kind's notices, only
 # for a `dest add` destination whose --kinds lists them (never main, never by default, while
 # they are tried out on the owner's own server): edit_lines = in member_post_edit notices, which
-# lines of the text changed, by their numbers only (post_edits.text_where).
+# lines of the text changed, by their numbers only (post_edits.text_where). The trial kinds
+# are notifications of their own that go, the same way, only to a `dest add` destination whose
+# --kinds list them: schedule = the free chat slot's thumbnail (the weekly schedule) changed.
 KIND_CHOICES = ("video", "short", "live", "post", "member_post", "collab", "thumbnail", "title", "chat",
-                "member_post_edit", "edit_lines")
+                "member_post_edit", "edit_lines", "schedule")
 OPT_IN_KINDS = ("collab",)
 EXTRA_KINDS = {"edit_lines": "member_post_edit"}  # extra -> the kind whose notices carry it
-DEFAULT_KINDS = tuple(k for k in KIND_CHOICES if k not in OPT_IN_KINDS and k not in EXTRA_KINDS)
-MAIN_KINDS = tuple(k for k in KIND_CHOICES if k not in EXTRA_KINDS)
-MENTION_KINDS = MAIN_KINDS  # an extra sends nothing of its own, so it has no mention
+TRIAL_KINDS = ("schedule",)
+DEFAULT_KINDS = tuple(k for k in KIND_CHOICES
+                      if k not in OPT_IN_KINDS and k not in EXTRA_KINDS and k not in TRIAL_KINDS)
+MAIN_KINDS = tuple(k for k in KIND_CHOICES if k not in EXTRA_KINDS and k not in TRIAL_KINDS)
+MENTION_KINDS = tuple(k for k in KIND_CHOICES if k not in EXTRA_KINDS)  # an extra sends nothing of its own
 # Kinds that link to a members-only post besides member_post itself: a destination leaving
 # member_post out (no members-only links on that server) gets none of them either.
 NEEDS_MEMBER_POST = ("member_post_edit",)
