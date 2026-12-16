@@ -6,7 +6,7 @@ import base64
 import binascii
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 DEFAULT_YOUTUBE_CHANNEL_ID = "UC8eitCE9Z6EwUCs-VUi1blg"  # @AchichiMela
@@ -125,6 +125,9 @@ class Config:
     # Where this runner keeps its local copy of the members-only posts (post_archive.py), for
     # `post-edits`. None: no copy is kept.
     post_archive_file: Path | None = None
+    # YouTube Data API key (YOUTUBE_API_KEY): read view counts with videos.list (milestones.py).
+    # None: they are read from the watch pages instead. Never shown (repr=False).
+    youtube_api_key: str | None = field(default=None, repr=False)
 
     @classmethod
     def from_env(cls) -> Config:
@@ -180,6 +183,7 @@ class Config:
             exclude_live_titles=exclude,
             thumb_dir=_env_path("THUMB_DIR"),
             post_archive_file=_env_path("POST_ARCHIVE_FILE"),
+            youtube_api_key=_env("YOUTUBE_API_KEY"),
         )
 
     @property

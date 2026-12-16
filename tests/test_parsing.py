@@ -118,6 +118,20 @@ def test_classify_keeps_the_stream_times_used_for_the_age_check():
     assert info.ended == datetime(2026, 11, 17, 23, 31, 5, tzinfo=timezone.utc)
 
 
+def test_classify_reads_the_view_count():
+    assert classify_video(_player(viewCount="1915778"), VideoRef("x" * 11)).views == 1915778
+    # the microformat's copy when videoDetails has none; nothing when neither is a number
+    assert classify_video(_player(micro={"viewCount": "42"}), VideoRef("x" * 11)).views == 42
+    assert classify_video(_player(viewCount="", micro={"viewCount": "1.9M"}), VideoRef("x" * 11)).views is None
+    assert classify_video(_player(viewCount=1915778), VideoRef("x" * 11)).views == 1915778
+    assert classify_video(_player(viewCount=True, micro={"viewCount": "7"}), VideoRef("x" * 11)).views == 7
+    assert classify_video(_player(viewCount="１２"), VideoRef("x" * 11)).views is None  # full-width digits
+    blocked = {"playabilityStatus": {"status": "LOGIN_REQUIRED"}}
+    assert classify_video(blocked, VideoRef("x" * 11)).views is None
+    assert classify_video(_player(videoId="x" * 11, viewCount="9"), VideoRef("x" * 11)).views == 9
+    assert classify_video(_player(videoId="y" * 11, viewCount="9"), VideoRef("x" * 11)).views is None
+
+
 def test_classify_falls_back_to_listing_hints_when_watch_page_blocked():
     blocked = {"playabilityStatus": {"status": "LOGIN_REQUIRED", "reason": "Sign in to confirm you're not a bot"}}
     ref = VideoRef("abcdefghijk", sources={"streams"}, live_hint="upcoming", title="枠")

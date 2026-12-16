@@ -25,12 +25,14 @@ MAIN = "main"
 # they are tried out on the owner's own server): edit_lines = in member_post_edit notices, which
 # lines of the text changed, by their numbers only (post_edits.text_where). The trial kinds
 # are notifications of their own that go, the same way, only to a `dest add` destination whose
-# --kinds list them: schedule = the free chat slot's thumbnail (the weekly schedule) changed.
+# --kinds list them: schedule = the free chat slot's thumbnail (the weekly schedule) changed;
+# forecast = once a day, when the videos registered with `milestone` should reach their view
+# counts. milestone (a registered video passed its view count) is an ordinary kind.
 KIND_CHOICES = ("video", "short", "live", "post", "member_post", "collab", "thumbnail", "title", "chat",
-                "member_post_edit", "edit_lines", "schedule")
+                "member_post_edit", "edit_lines", "schedule", "milestone", "forecast")
 OPT_IN_KINDS = ("collab",)
 EXTRA_KINDS = {"edit_lines": "member_post_edit"}  # extra -> the kind whose notices carry it
-TRIAL_KINDS = ("schedule",)
+TRIAL_KINDS = ("schedule", "forecast")
 DEFAULT_KINDS = tuple(k for k in KIND_CHOICES
                       if k not in OPT_IN_KINDS and k not in EXTRA_KINDS and k not in TRIAL_KINDS)
 MAIN_KINDS = tuple(k for k in KIND_CHOICES if k not in EXTRA_KINDS and k not in TRIAL_KINDS)

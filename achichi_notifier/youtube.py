@@ -1,10 +1,12 @@
-"""Fetching and parsing public YouTube pages (no API key required).
+"""Fetching and parsing public YouTube pages (no API key required; with one, view counts
+come from the YouTube Data API instead of the watch pages: fetch_view_counts).
 
 Sources used per check:
   * RSS feed           -> latest uploads incl. shorts (link contains /shorts/)
   * /videos, /shorts, /streams tabs -> fresher than RSS, also lists upcoming stream slots
   * /watch?v=ID        -> classification (upcoming / live / premiere / archive), schedule, publish date
   * /posts tab         -> community posts; members-only posts are visible only with member cookies
+  * Data API videos.list -> view counts of videos registered with `milestone` (YOUTUBE_API_KEY)
 """
 
 from __future__ import annotations
@@ -25,6 +27,8 @@ import requests
 log = logging.getLogger(__name__)
 
 BASE = "https://www.youtube.com"
+DATA_API = "https://www.googleapis.com/youtube/v3"
+API_BATCH = 50  # videos.list takes up to 50 ids per call (1 quota unit per call)
 THUMBS = "https://i.ytimg.com/vi"
 # Seconds to connect (to each of i.ytimg.com's many addresses in turn) and to read.
 THUMB_TIMEOUT = (3, 10)
@@ -101,6 +105,9 @@ class VideoInfo:
     channel_url: str | None = None
     channel_id: str | None = None  # the channel the video is on (UC...), from its watch page
     gone: bool = False  # the watch page says the video does not exist (deleted) or is private
+    # Total views as the watch page gives them (videoDetails.viewCount); None when it gives none.
+    # While a stream is on air YouTube counts it differently, so only finished videos use it.
+    views: int | None = None
 
 
 @dataclass
@@ -464,7 +471,20 @@ def classify_video(player: dict | None, ref: VideoRef) -> VideoInfo:
         channel_url=(micro.get("ownerProfileUrl") or "").replace("http://", "https://", 1) or None,
         channel_id=details.get("channelId") or micro.get("externalChannelId") or None,
         gone=_gone_playability(status),
+        # never the count of another video's page (a redirect or a mixed-up response)
+        views=(_view_count(details.get("viewCount"), micro.get("viewCount"))
+               if details.get("videoId", video_id) == video_id else None),
     )
+
+
+def _view_count(*values: Any) -> int | None:
+    """The first of the watch page's view counts that is a plain number of views."""
+    for value in values:
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            return value
+        if isinstance(value, str) and value.isascii() and value.isdigit():
+            return int(value)
+    return None
 
 
 def _is_members_only_renderer(post: dict) -> bool:
@@ -794,8 +814,9 @@ class YouTubeClient:
     def __init__(self, channel_id: str, cookie_text: str | None = None,
                  cookie_error: str | None = None, timeout: float = 20.0,
                  cookie_source: str | None = None, cookie_transient: bool = False,
-                 cookies_configured: bool | None = None):
+                 cookies_configured: bool | None = None, api_key: str | None = None):
         self.channel_id = channel_id
+        self.api_key = api_key  # YouTube Data API key: view counts only (fetch_view_counts)
         self.timeout = timeout
         self.session = self._new_session()
         self.session.cookies.set("SOCS", "CAI", domain=".youtube.com")  # skip consent wall
@@ -828,7 +849,7 @@ class YouTubeClient:
         source = cfg.load_cookies()
         client = cls(cfg.youtube_channel_id, source.text, source.error,
                      cookie_source=source.origin, cookie_transient=source.transient,
-                     cookies_configured=cfg.cookies_configured)
+                     cookies_configured=cfg.cookies_configured, api_key=cfg.youtube_api_key)
         client.cookie_info = source.info
         return client
 
@@ -987,6 +1008,42 @@ class YouTubeClient:
             if status.get("status") == "LOGIN_REQUIRED" and not player.get("videoDetails"):
                 log.warning("watch page for %s asks for sign-in (bot check?)", ref.video_id)
         return classify_video(player, ref)
+
+    def fetch_view_counts(self, video_ids: list[str]) -> dict[str, int]:
+        """Total views by video id, from the YouTube Data API (videos.list, part=statistics: one
+        quota unit per call of up to API_BATCH ids). A video the API does not list (deleted,
+        private, a wrong id) or lists without a count is missing from the result. The key goes in
+        a header, never in the URL, and errors never quote the request."""
+        if not self.api_key:
+            raise YouTubeError("no YouTube Data API key (YOUTUBE_API_KEY)")
+        counts: dict[str, int] = {}
+        for start in range(0, len(video_ids), API_BATCH):
+            batch = video_ids[start:start + API_BATCH]
+            try:
+                resp = requests.get(f"{DATA_API}/videos", timeout=THUMB_TIMEOUT,
+                                    headers={"X-Goog-Api-Key": self.api_key},
+                                    params={"part": "statistics", "id": ",".join(batch),
+                                            "fields": "items(id,statistics/viewCount)"})
+            except (requests.RequestException, ValueError) as exc:
+                raise YouTubeError(f"videos.list failed: {exc.__class__.__name__}") from None
+            try:
+                body = resp.json()
+            except ValueError:
+                body = None
+            if resp.status_code != 200:
+                errors = _dig(body, "error", "errors") if isinstance(body, dict) else None
+                reasons = sorted({str(e.get("reason")) for e in errors or [] if isinstance(e, dict) and e.get("reason")})
+                raise YouTubeError(f"videos.list -> HTTP {resp.status_code}"
+                                   + (f" ({', '.join(reasons)})" if reasons else ""))
+            if not isinstance(body, dict) or not isinstance(body.get("items", []), list):
+                raise YouTubeError("videos.list returned no JSON object with a list of items")
+            for item in body.get("items") or []:
+                if not isinstance(item, dict) or item.get("id") not in batch:
+                    continue
+                views = _view_count(_dig(item, "statistics", "viewCount"))
+                if views is not None:
+                    counts[item["id"]] = views
+        return counts
 
     def fetch_posts_page(self, member: bool = False) -> PostsPage:
         """The posts tab, logged out (default) or with the member's cookies."""

@@ -27,7 +27,7 @@ BACKLOG_PREFIX = "backlog@"  # pending entries recorded at the members-only comp
 KNOWN_KEYS = {"version", "videos", "posts", "seeded", "runners", "alerts", "pending",
               "destinations", "destinations_updated", "undelivered", "muted", "live",
               "thumbs", "thumbs_listed", "thumbs_listed_ok", "titles", "chats", "chat_log",
-              "post_edits"}
+              "post_edits", "milestones"}
 UNDELIVERED_KEEP_HOURS = 24
 LOST_REPORT_KEEP_DAYS = 7  # an unreported lost notification waits this long for the #管理 alert
 UNHANDLED_KEEP_DAYS = 30  # an undelivered entry no run has handled yet (bot stopped meanwhile)
@@ -181,6 +181,9 @@ class State:
     # found) version, next: an edited version due for a notice, at: when the hashes were set,
     # seen: when a member view last showed the post}.
     post_edits: dict[str, dict] = field(default_factory=dict)
+    # View-count milestones registered with `milestone` (see milestones.py, which documents the
+    # fields): "<video id>@<goal>" -> {video, goal, reg, done, hit, last, points, ...}.
+    milestones: dict[str, dict] = field(default_factory=dict)
     # Unknown top-level keys written by a newer version are carried through untouched,
     # so an older copy of the bot (e.g. on the Mac) never erases them.
     extra: dict = field(default_factory=dict)
@@ -211,6 +214,7 @@ class State:
             chats={k: dict(v) for k, v in (data.get("chats") or {}).items() if isinstance(v, dict)},
             chat_log={k: dict(v) for k, v in (data.get("chat_log") or {}).items() if isinstance(v, dict)},
             post_edits={k: dict(v) for k, v in (data.get("post_edits") or {}).items() if isinstance(v, dict)},
+            milestones={k: dict(v) for k, v in (data.get("milestones") or {}).items() if isinstance(v, dict)},
             extra={k: v for k, v in data.items() if k not in KNOWN_KEYS},
         )
 
@@ -236,6 +240,7 @@ class State:
             "chats": self.chats,
             "chat_log": self.chat_log,
             "post_edits": self.post_edits,
+            "milestones": self.milestones,
         }
 
     def merge_from(self, other: State) -> None:
@@ -347,6 +352,12 @@ class State:
             if seen := _max_iso(mine.get("seen"), theirs.get("seen")):
                 keep["seen"] = seen
             self.post_edits[key] = keep
+        from . import milestones  # milestones.py imports this module
+        for key, theirs in other.milestones.items():
+            mine = self.milestones.get(key)
+            # An announced milestone stays announced (never twice); a newer `milestone`
+            # registration or removal wins; readings of both copies are kept (milestones.merge).
+            self.milestones[key] = dict(theirs) if mine is None else milestones.merge(mine, theirs)
         # A pending post that either side has since announced or seen publicly is settled.
         for key in [k for k in self.pending if k in self.posts]:
             del self.pending[key]
@@ -405,6 +416,8 @@ class State:
                         and ((t := parse_time(v.get("seen"))) is None or t.timestamp() >= edit_cutoff)),
                        key=lambda kv: str(kv[1].get("seen") or ""), reverse=True)
         self.post_edits = dict(edits[:POST_EDIT_MAX_ENTRIES])
+        from . import milestones  # milestones.py imports this module
+        self.milestones = milestones.prune(self.milestones, datetime.now(timezone.utc))
         cutoff = datetime.now(timezone.utc).timestamp() - PENDING_TTL_HOURS * 3600
         self.pending = {k: v for k, v in self.pending.items()
                         if (t := parse_time(v.removeprefix(BACKLOG_PREFIX))) is None

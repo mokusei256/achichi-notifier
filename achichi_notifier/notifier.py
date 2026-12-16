@@ -15,7 +15,7 @@ from functools import lru_cache
 from . import chat as chat_watch
 from . import control
 from . import destinations as dests
-from . import post_archive, post_edits
+from . import milestones, post_archive, post_edits
 from . import render
 from .config import Config, ConfigError
 from .discord_api import SUPPRESS_NOTIFICATIONS, DiscordClient, DiscordError, mark_preview
@@ -33,7 +33,7 @@ from .youtube import (
 log = logging.getLogger(__name__)
 
 ROLES = ("primary", "fallback")
-FEATURES = ("destinations", "preview_mark", "pause", "live_start")
+FEATURES = ("destinations", "preview_mark", "pause", "live_start", "milestones")
 COOKIE_ALERT_INTERVAL = timedelta(hours=24)
 # Consecutive failed members-only checks before the state channel is told (~30 min on the
 # Windows primary, ~1h on the Mac). Covers temporary page problems and Firefox-profile reads
@@ -102,6 +102,8 @@ class CollectResult:
     cookie_source: str | None = None  # firefox | file | env
     thumb_problem: str | None = None  # thumbnail checks need a look (see _thumb_alert)
     title_problem: str | None = None  # title checks need a look (the same)
+    milestone_problem: str | None = None  # view-count milestone checks need a look (the same)
+    milestone_gone: tuple = ((), None)  # (keys, report) of gone milestones #管理 has not heard of
     chat_kept: list = field(default_factory=list)  # chat messages kept this run (chat.py)
     queued: set = field(default_factory=set)
 
@@ -243,6 +245,17 @@ def _mark_handled(state: State, note: Notification) -> None:
         return
     if note.item_type == "post_edit":
         post_edits.settle(state, note.item_id, now_iso())
+        return
+    if note.item_type == "milestone":
+        entry = state.milestones.get(note.item_id)
+        if entry is not None:  # announced: never again (State.merge_from keeps it so)
+            milestones.settle(entry, "announced", now_iso())
+        return
+    if note.item_type == "forecast":
+        day = note.item_id.partition("@")[2]
+        for entry in state.milestones.values():
+            if milestones.waiting(entry):
+                entry["fc"] = day  # today's forecast is out (or held back by a stop)
         return
     if note.item_type == "thumbnail":
         video_id, _, version = note.item_id.partition("@")
@@ -609,6 +622,35 @@ class Notifier:
                 sort_key=notice.sort_key, payload=notice.payload,
             ))
 
+    def check_milestones(self, state: State, result: CollectResult) -> None:
+        """View counts of the videos registered with `milestone` (milestones.py): a notice for
+        each that reached its goal, and once a day the forecast. A reached goal no destination
+        takes yet is held (it stays due) rather than settled unsent. A secondary feature:
+        whatever goes wrong here is logged, never stops this run's other notifications."""
+        result.milestone_gone = milestones.MilestoneWatch.gone_reports(state)  # also with nothing to read
+        if not any(milestones.waiting(e) for e in state.milestones.values()):
+            return
+        watch = milestones.MilestoneWatch(self.yt, self.now)
+        try:
+            notices = watch.run(state, result.meta)
+            daily = watch.forecast_notice(state, result.meta)
+        except Exception as exc:  # noqa: BLE001
+            log.exception("milestone check failed")
+            result.milestone_problem = f"確認中にエラーが起きました（{exc.__class__.__name__}）"
+            return
+        result.milestone_problem = watch.problem
+        result.milestone_gone = watch.gone_reports(state)
+        if notices and not any(d.wants("milestone") for d in dests.resolve(self.cfg, state)):
+            log.warning("%d view-count milestone(s) reached, but no destination takes milestone notices: "
+                        "held until one does", len(notices))
+            notices = []
+        for notice in notices:
+            result.queue(Notification(kind="milestone", item_type="milestone", item_id=notice.key,
+                                      sort_key=notice.sort_key, payload=notice.payload))
+        if daily is not None:
+            result.queue(Notification(kind="milestone_forecast", item_type="forecast", item_id=daily.key,
+                                      sort_key=daily.sort_key, payload=daily.payload))
+
     def check_chats(self, state: State, result: CollectResult) -> None:
         """This channel's messages in the watched live chats (see chat.py). What a run keeps is
         announced to the destinations that take "chat"; one that reached no
@@ -816,6 +858,7 @@ class Notifier:
             self.check_posts(state, result, include_public=True)
             self.check_chats(state, result)
             self.check_thumbnails(state, result)
+            self.check_milestones(state, result)
         elif mode == "members":
             self.check_posts(state, result, include_public=False)
         else:
@@ -1024,27 +1067,37 @@ THUMB_ALERT_STREAK = 6  # runs in a row (half an hour) before #管理 hears abou
 THUMB_ALERT_INTERVAL = timedelta(hours=24)
 
 
+# what -> (what is checked, the logger name in notifier.log, the runner's streak counter)
+ALERT_SUBJECTS = {"thumbnails": ("サムネイル変更", "thumbnail", "thumb_problem_streak"),
+                  "titles": ("タイトル変更", "title", "title_problem_streak"),
+                  "milestones": ("再生回数の節目", "milestone", "milestone_problem_streak"),
+                  # a one-off report (its text says 通知しませんでした): never held back by the others' daily limit
+                  "milestones_gone": ("再生回数の節目", "milestone", "milestone_gone_streak")}
+
+
 def _thumb_alert(cfg: Config, discord: DiscordClient | None, state: State, runner: dict,
-                 problem: str | None, what: str = "thumbnails") -> None:
-    """Thumbnail (or title, what="titles") checks keep running into trouble, or skipped a burst
-    of changes: tell #管理, at most once a day for each."""
-    streak = "thumb_problem_streak" if what == "thumbnails" else "title_problem_streak"
+                 problem: str | None, what: str = "thumbnails") -> bool:
+    """Thumbnail (or title, what="titles"; view-count milestone, what="milestones") checks keep
+    running into trouble, or skipped something: tell #管理, at most once a day for each (a one-off
+    report, what="milestones_gone", whenever there is one). True when it was sent."""
+    name, logger, streak = ALERT_SUBJECTS[what]
     runner[streak] = int(runner.get(streak) or 0) + 1 if problem else 0
     if not problem or (runner[streak] < THUMB_ALERT_STREAK and "通知しませんでした" not in problem):
-        return
+        return False
     if discord is None or cfg.state_backend != "discord" or not cfg.state_channel_id:
-        return
+        return False
     now = datetime.now(timezone.utc)
-    if _fresh(state.alerts.get(what), now, THUMB_ALERT_INTERVAL.total_seconds() / 60):
-        return
-    name, logger = ("サムネイル", "thumbnail") if what == "thumbnails" else ("タイトル", "title")
-    message = (f"⚠️ **{name}変更の確認で問題が起きています**: {problem}\n"
+    if what != "milestones_gone" and _fresh(state.alerts.get(what), now, THUMB_ALERT_INTERVAL.total_seconds() / 60):
+        return False
+    message = (f"⚠️ **{name}の確認で問題が起きています**: {problem}\n"
                f"動画・配信の通知には影響しません。続くようなら `notifier.log` の {logger} の行を確認してください。")
     try:
         discord.send(cfg.state_channel_id, {"content": message, "allowed_mentions": {"parse": []}})
         state.alerts[what] = now_iso()
     except DiscordError as exc:
         log.warning("could not send the %s alert: %s", logger, exc)
+        return False
+    return True
 
 
 DESTINATION_ALERT_INTERVAL = timedelta(hours=12)
@@ -1317,6 +1370,11 @@ def run(cfg: Config, role: str = "primary", dry_run: bool = False) -> int:
     if mode == "full" and not dry_run:
         _thumb_alert(cfg, sender, state, runner, result.thumb_problem)
         _thumb_alert(cfg, sender, state, runner, result.title_problem, what="titles")
+        _thumb_alert(cfg, sender, state, runner, result.milestone_problem, what="milestones")
+        gone_keys, gone_report = result.milestone_gone
+        if gone_report and _thumb_alert(cfg, sender, state, runner, gone_report, what="milestones_gone"):
+            for key in gone_keys:  # reported: never again (until then every run tries)
+                state.milestones.get(key, {}).pop("unreported", None)
 
     targets_all = dests.resolve(cfg, state)
     recent = _RecentlyPosted(sender) if sender is not None and not dry_run else None
@@ -1495,6 +1553,32 @@ def preview(cfg: Config, send: bool = False, dest_name: str = dests.MAIN, force:
                 render.schedule_payload(free_chat.listed_title or free_chat.title or free_chat.video_id, url,
                                         result.meta, changed, "attachment://schedule.jpg"),
                 files=[("schedule.jpg", image)]))
+    if only is not None and "milestone" in only:
+        # A round number the newest video has passed already (never a goal it has not reached)
+        ref = next((r for r in refs if not r.is_short and "streams" not in r.sources), None)
+        info = yt.fetch_video_info(ref) if ref else None
+        goal = milestones.passed_goal(info.views) if info and milestones.readable(info) else None
+        if goal is None:
+            result.errors.append("milestone: no video's view count could be read")
+        else:
+            entry = {"video": info.video_id, "goal": goal, "hit": [int(notifier.now.timestamp()), info.views],
+                     **milestones.describe(info)}
+            notes.append(Notification("milestone", "milestone", f"{info.video_id}@{goal}", notifier.now,
+                                      milestones.MilestoneWatch.payload(entry, result.meta, yt.channel_id)))
+    if only is not None and "forecast" in only:
+        # The forecast of the registered videos (from the shared state, read-only)
+        cfg.require_discord()
+        shared = make_store(cfg, DiscordClient(cfg.discord_token)).load()
+        entries = [e for _, e in sorted(shared.milestones.items())
+                   if milestones.waiting(e) and not milestones.due(e)][:milestones.MAX_FORECASTS]
+        if not entries:
+            result.errors.append("forecast: no video is waiting for a view count (register one with `milestone`)")
+        else:
+            notes.append(Notification(
+                "milestone_forecast", "forecast", "forecast@preview", notifier.now,
+                render.forecast_payload([(e, milestones.forecast_text(e, notifier.now),
+                                      milestones.meta_for(e, result.meta, yt.channel_id)) for e in entries],
+                                    notifier.now)))
     posts_wanted = only is None or bool({"post", "member_post"} & only)
     member_page = notifier._fetch_member_page(result) if posts_wanted else None
     public_page = None

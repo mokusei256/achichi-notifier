@@ -6,6 +6,7 @@
     python -m achichi_notifier stop | resume | status
     python -m achichi_notifier delete --since 1h [--yes]
     python -m achichi_notifier watch <url> | --list | --remove <url>
+    python -m achichi_notifier milestone <url>... [--views 200万] | --list | --remove <url>
     python -m achichi_notifier chat <url> | --list | --log [--limit N] | --remove <url>
 """
 
@@ -298,6 +299,16 @@ def main(argv: list[str] | None = None) -> int:
     p_watch.add_argument("--list", action="store_true", help="show the registered streams")
     p_watch.add_argument("--remove", metavar="URL_OR_ID", help="stop watching this stream")
 
+    p_ms = sub.add_parser("milestone", help="announce when a video passes a view count (e.g. 200万), "
+                                             "with a daily forecast of when it gets there")
+    p_ms.add_argument("urls", nargs="*", metavar="URL_OR_ID", help="the videos' URLs or ids")
+    p_ms.add_argument("--views", metavar="COUNT",
+                      help="the view count to announce: 200万, 2000000... (default: the next round number, "
+                           "e.g. 200万 for 1,915,777)")
+    p_ms.add_argument("--list", action="store_true", help="show the registered videos, their counts and forecasts")
+    p_ms.add_argument("--remove", metavar="URL_OR_ID",
+                      help="stop watching this video (every goal of it, or the one --views names)")
+
     p_chat = sub.add_parser("chat", help="keep this channel's messages (and what it pins) from a stream's "
                                           "live chat, e.g. the free chat; new ones are sent to the "
                                           "destinations taking chat (main and, by default, every other)")
@@ -326,7 +337,9 @@ def main(argv: list[str] | None = None) -> int:
                        f"(default for a new destination: all but "
                        f"{','.join((*dests.OPT_IN_KINDS, *dests.EXTRA_KINDS, *dests.TRIAL_KINDS))}; "
                        f"edit_lines adds line numbers to member_post_edit notices; "
-                       f"schedule = the free chat slot's thumbnail, the weekly schedule)")
+                       f"schedule = the free chat slot's thumbnail, the weekly schedule; "
+                       f"milestone = a video registered with `milestone` passed its view count; "
+                       f"forecast = once a day, when those videos should get there)")
     for key in dests.MENTION_KINDS:
         d_add.add_argument(f"--mention-{key.replace('_', '-')}", dest=f"mention_{key}",
                            help=f"mention for {key}, e.g. '<@&ROLE_ID>' or @everyone")
@@ -398,6 +411,13 @@ def main(argv: list[str] | None = None) -> int:
             if args.list or not args.url:
                 return watch_cli.cmd_list(cfg)
             return watch_cli.cmd_add(cfg, args.url)
+        if args.command == "milestone":
+            from . import milestone_cli
+            if args.remove:
+                return milestone_cli.cmd_remove(cfg, args.remove, args.views)
+            if args.list or not args.urls:
+                return milestone_cli.cmd_list(cfg)
+            return milestone_cli.cmd_add(cfg, args.urls, args.views)
         if args.command == "chat":
             from . import chat_cli
             if args.remove:

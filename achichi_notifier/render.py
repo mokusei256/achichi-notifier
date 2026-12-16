@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 from .youtube import ChannelMeta, Post, VideoInfo
 
@@ -31,6 +31,10 @@ HEADLINES = {
     # The thumbnail of a free chat slot (a stream EXCLUDE_LIVE_TITLES leaves out), where the
     # channel puts its weekly schedule, was changed.
     "schedule": "📅 予定表が更新されました",
+    # A video registered with `milestone` passed its view count (the message names the number).
+    "milestone": "🎉 再生回数の節目を突破しました",
+    # The daily forecast of when the registered videos reach their view counts (silent).
+    "milestone_forecast": "📈 再生回数の節目の達成予想",
 }
 LABELS = {
     "video": "動画", "short": "ショート", "premiere": "プレミア公開",
@@ -51,6 +55,7 @@ GROUPS = {
     "chat": "live", "chat_pinned": "live",
     "title_live": "live", "title_video": "video", "title_short": "short",
     "schedule": "live",
+    "milestone": "video", "milestone_forecast": "video",
 }
 # Notification kinds a destination takes or leaves on their own (destinations.KIND_CHOICES);
 # every other kind goes by its GROUPS entry.
@@ -58,10 +63,14 @@ DEST_KINDS = {"member_post": "member_post", "member_post_edit": "member_post_edi
               "thumb_live": "thumbnail", "thumb_video": "thumbnail", "thumb_short": "thumbnail",
               "chat": "chat", "chat_pinned": "chat",
               "title_live": "title", "title_video": "title", "title_short": "title",
-              "schedule": "schedule"}
+              "schedule": "schedule", "milestone": "milestone", "milestone_forecast": "forecast"}
+_JST = timezone(timedelta(hours=9))
 THUMB_COLOR = 0xF1C40F
 TITLE_COLOR = 0x1ABC9C
 SCHEDULE_COLOR = 0x3498DB
+MILESTONE_COLOR = 0xFFB300
+FORECAST_COLOR = 0x607D8B
+SUPPRESS_NOTIFICATIONS = 1 << 12  # Discord's "@silent" message flag (discord_api has the same)
 CHAT_COLOR = 0x9B59B6
 CHAT_KIND_LABELS = {"chat": "チャット", "superchat": "スーパーチャット", "sticker": "スーパーステッカー",
                     "membership": "メンバーシップ"}
@@ -244,6 +253,66 @@ def schedule_payload(title: str, url: str, meta: ChannelMeta | None, changed: da
     if author := _author(meta):
         embed["author"] = author
     return {"content": _content("schedule", None), "embeds": [embed], "allowed_mentions": _allowed_mentions(None)}
+
+
+def format_count(n: int) -> str:
+    """A view count in Japanese units when round (2000000 -> 200万, 150000000 -> 1億5000万),
+    else with thousands separators."""
+    if n <= 0 or n % 10_000:
+        return f"{n:,}"
+    oku, man = divmod(n // 10_000, 10_000)
+    return (f"{oku}億" if oku else "") + (f"{man}万" if man else "")
+
+
+def milestone_payload(video_id: str, title: str, goal: int, views: int, reached: datetime,
+                      thumb: str | None, published: datetime | None, meta: ChannelMeta | None) -> dict:
+    """A registered video passed `goal` views (milestones.py): the link carries the goal, so the
+    "already posted?" check tells it from the video's own notice and from other goals."""
+    embed: dict = {
+        "title": _cut(title, 256),
+        "url": f"https://www.youtube.com/watch?v={video_id}#views-{goal}",
+        "color": MILESTONE_COLOR,
+        "description": f"再生回数が **{format_count(goal)}回** を超えました。",
+        "image": {"url": thumb or f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"},
+        "fields": [{"name": "確認したときの再生回数", "value": f"{views:,} 回", "inline": True}],
+        "footer": {"text": "YouTube・再生回数"},
+        "timestamp": reached.isoformat(),
+    }
+    if published:
+        days = (reached.astimezone(_JST).date() - published.astimezone(_JST).date()).days
+        embed["fields"].append({"name": "公開から", "value": f"{days:,} 日（{published.astimezone(_JST):%Y/%m/%d} 公開）",
+                                "inline": True})
+    if author := _author(meta):
+        embed["author"] = author
+    return {"content": f"🎉 {format_count(goal)}回再生を突破しました", "embeds": [embed],
+            "allowed_mentions": _allowed_mentions(None)}
+
+
+def forecast_payload(entries: list[tuple[dict, str, ChannelMeta | None]], now: datetime) -> dict:
+    """The daily forecast (milestones.forecast_text) for each waiting `milestone` entry, with the
+    channel of its video, sent without sound or push (a status report, not news;
+    discord_api.SILENT_NOTICES keeps it from being taken for a preview)."""
+    embeds = []
+    for entry, text, meta in entries:
+        last = entry.get("last") or [0, 0]
+        goal = int(entry["goal"])
+        embed: dict = {
+            "title": _cut(str(entry.get("title") or entry["video"]), 256),
+            # one link per goal and day: the "already posted?" check never takes it for another day's
+            "url": f"https://www.youtube.com/watch?v={entry['video']}#forecast-{goal}-{now.astimezone(_JST):%Y%m%d}",
+            "color": FORECAST_COLOR,
+            "description": _cut(f"**{format_count(goal)}回**まで あと {max(0, goal - int(last[1])):,} 回"
+                                f"（いま {int(last[1]):,} 回）\n{text}", 4000),
+            "footer": {"text": "YouTube・再生回数の予想"},
+            "timestamp": now.isoformat(),
+        }
+        if entry.get("thumb"):
+            embed["thumbnail"] = {"url": entry["thumb"]}
+        if author := _author(meta):
+            embed["author"] = author
+        embeds.append(embed)
+    return {"content": HEADLINES["milestone_forecast"], "embeds": embeds,
+            "allowed_mentions": _allowed_mentions(None), "flags": SUPPRESS_NOTIFICATIONS}
 
 
 def title_payload(kind: str, url: str, old: str, new: str, label: str, meta: ChannelMeta | None,

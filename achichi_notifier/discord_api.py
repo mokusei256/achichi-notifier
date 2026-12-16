@@ -20,6 +20,8 @@ PREVIEW_MARK = "\u200b"  # zero-width space
 # Earlier versions marked previews differently; those messages still count as previews.
 SUPPRESS_NOTIFICATIONS = 1 << 12  # "@silent" flag (previews of the previous version)
 LEGACY_PREVIEW_PREFIX = "【プレビュー】"  # previews of older versions
+# Real notifications sent with the @silent flag (render.HEADLINES["milestone_forecast"]): not previews.
+SILENT_NOTICES = ("📈 再生回数の節目の達成予想",)
 
 
 def mark_preview(content: str) -> str:
@@ -28,8 +30,10 @@ def mark_preview(content: str) -> str:
 
 def is_preview(message: dict) -> bool:
     content = message.get("content") or ""
-    return (content.endswith(PREVIEW_MARK) or content.startswith(LEGACY_PREVIEW_PREFIX)
-            or bool(int(message.get("flags") or 0) & SUPPRESS_NOTIFICATIONS))
+    if content.endswith(PREVIEW_MARK) or content.startswith(LEGACY_PREVIEW_PREFIX):
+        return True
+    silent = bool(int(message.get("flags") or 0) & SUPPRESS_NOTIFICATIONS)
+    return silent and not any(headline in content for headline in SILENT_NOTICES)
 
 
 class DiscordError(Exception):
