@@ -3,7 +3,9 @@
 Every full run reads the view counts of the registered videos in one YouTube Data API call
 (videos.list: one quota unit per run, with YOUTUBE_API_KEY). Without a key, or when the call
 fails, the watch pages are read instead: at most LOOKS_PER_RUN per run, each again after half
-the forecast time to the goal (between MIN_GAP and MAX_GAP). The first reading at or past the
+the forecast time to the goal (between MIN_GAP and MAX_GAP). A video that could reach its goal
+before the next run (close()) is read again every CLOSE_EVERY within the run, with the API only
+(MilestoneWatch.closing / recheck, notifier.run). The first reading at or past the
 goal is kept ("hit") and announced once, to every destination taking "milestone" notices; a
 notice that reached nobody is tried again in the next runs, and one no destination takes yet is
 held until one does (notifier.check_milestones).
@@ -57,6 +59,18 @@ MAX_FORECASTS = 10  # embeds in one Discord message
 GONE_AFTER = timedelta(hours=24)  # a watch page saying "deleted / private" this long: stop watching
 FAIL_ALERT = 12  # watch-page reads failing in a row before #管理 hears of it
 STALE = timedelta(hours=1)  # a forecast from readings older than this says when they were read
+# Near the goal (API only, notifier.run): after its notices, a run reads the videos close to their
+# goal again every CLOSE_EVERY, the last time at CLOSE_UNTIL into the run, and announces one that
+# reached it at once. The scheduled task stops a run at 4 minutes (install.ps1) and the next one
+# starts at 5: what comes after the last read (sending, the state save) keeps over a minute.
+RUN_EVERY = 5 * 60  # seconds between runs (install.ps1 -IntervalMinutes)
+CLOSE_EVERY = 60  # seconds between the reads near the goal
+CLOSE_UNTIL = 170  # seconds into the run: the last read near the goal
+CLOSE_MIN_WAIT = 20  # less time than this left: no more waiting
+CLOSE_SLACK = 15  # a read that would start later than CLOSE_UNTIL by more than this is skipped
+CLOSE_LOOK = 12 * 60  # close: the recent pace reaches the goal within this (twice the time to the
+# next run's reading, with slack, for a faster spell)
+RATE_SPAN = 10 * 60  # the recent pace: from the newest reading and one at least this much older
 # forecast()
 MIN_SPAN = 3 * HOUR  # readings needed before any forecast
 PROFILE_SPAN = DAY  # less than this: the average pace so far, no hour-of-day pattern
@@ -145,6 +159,30 @@ def record(entry: dict, ts: int, views: int) -> None:
     if not points or ts - points[-1][0] >= POINT_EVERY:
         points.append((ts, views))
     entry["points"] = [list(p) for p in points if p[0] >= ts - KEEP_POINTS][-MAX_POINTS:]
+
+
+def recent_rate(entry: dict) -> float | None:
+    """Views a second between the newest reading and the newest one at least RATE_SPAN older
+    (None without such a pair, or when that one is over MAX_PAIR_GAP older)."""
+    found = readings(entry)
+    if not found:
+        return None
+    ts, views = found[-1]
+    for then, before in reversed(found[:-1]):
+        if ts - then >= RATE_SPAN:
+            return max(0.0, (views - before) / (ts - then)) if ts - then <= MAX_PAIR_GAP else None
+    return None
+
+
+def close(entry: dict, now: datetime) -> bool:
+    """Waiting, not reached, read within RUN_EVERY, and at the recent pace reaching the goal
+    within CLOSE_LOOK: read again before the run ends (MilestoneWatch.closing)."""
+    if not waiting(entry) or due(entry) or not isinstance(entry.get("video"), str):
+        return False
+    last, rate = _pair(entry.get("last")), recent_rate(entry)
+    if last is None or not rate or now.timestamp() - last[0] > RUN_EVERY:
+        return False
+    return goal_of(entry) - last[1] <= rate * CLOSE_LOOK
 
 
 def settle(entry: dict, done: str, now_iso: str) -> None:
@@ -384,6 +422,7 @@ class MilestoneWatch:
         self.now = now
         self.problems: list[str] = []  # for the #管理 alert (notifier._thumb_alert, what="milestones")
         self.pages: dict[str, VideoInfo] = {}  # watch pages read this run
+        self.api_videos: set[str] = set()  # the API gave their counts: only they are read again (closing)
 
     @property
     def problem(self) -> str | None:
@@ -406,6 +445,7 @@ class MilestoneWatch:
         if videos and self.yt.api_key:
             try:
                 counts = self.yt.fetch_view_counts(videos)
+                self.api_videos = set(counts)
             except YouTubeError as exc:
                 self.problems.append(f"YouTube Data API で再生回数を読めません（{exc}）。視聴ページで読んでいます")
                 log.warning("view counts: %s; reading the watch pages instead", exc)
@@ -436,12 +476,7 @@ class MilestoneWatch:
         for entry in reading.values():
             views = counts.get(entry.get("video"))
             if views is not None:
-                entry.pop("gone_since", None)  # listed again: deleted / private was a passing state
-                entry.pop("fails", None)  # read again (from either source)
-                record(entry, ts, views)
-                if views >= goal_of(entry):
-                    entry.update(hit=[ts, views], at=now_iso)
-                    log.info("milestone: %s reached %d views", entry["video"], goal_of(entry))
+                self._read(entry, ts, views, now_iso)
             if entry.get("video") in looked and not entry.get("done"):
                 entry["next"] = (self.now + self._gap(entry)).isoformat()
             elif views is not None:
@@ -457,6 +492,48 @@ class MilestoneWatch:
         return [Notice(key, self.payload(entry, meta, channel_id),
                        datetime.fromtimestamp(entry["hit"][0], timezone.utc))
                 for key, entry in sorted(state.milestones.items()) if due(entry)]
+
+    @staticmethod
+    def _read(entry: dict, ts: int, views: int, now_iso: str) -> bool:
+        """A count read for the entry (from either source): kept; True when it reaches the goal."""
+        entry.pop("gone_since", None)  # listed again: deleted / private was a passing state
+        entry.pop("fails", None)  # read again
+        record(entry, ts, views)
+        if views < goal_of(entry):
+            return False
+        entry.update(hit=[ts, views], at=now_iso)
+        log.info("milestone: %s reached %d views", entry["video"], goal_of(entry))
+        return True
+
+    def closing(self, state, now: datetime) -> list[str]:
+        """The videos to read again before the run ends (notifier.run, every CLOSE_EVERY): those
+        close to their goal (close()) whose counts the API gives (never the watch pages)."""
+        return sorted({e["video"] for e in state.milestones.values()
+                       if close(e, now) and e["video"] in self.api_videos})
+
+    def recheck(self, state, meta: ChannelMeta | None, now: datetime) -> list[Notice]:
+        """One more API read of the videos close to their goal: the notices of those that reached
+        it now. A failed read ends the reads near the goal for this run (the next run reads again)."""
+        videos = self.closing(state, now)
+        if not videos:
+            return []
+        try:
+            counts = self.yt.fetch_view_counts(videos)
+        except YouTubeError as exc:
+            self.api_videos = set()
+            log.warning("view counts near the goal: %s; the next run reads them again", exc)
+            return []
+        self.api_videos -= set(videos) - set(counts)  # one the API no longer gives is left to the next run
+        ts, now_iso = int(now.timestamp()), now.isoformat()
+        reached = []
+        for key, entry in sorted(state.milestones.items()):
+            views = counts.get(entry.get("video")) if waiting(entry) and not due(entry) else None
+            if views is not None and self._read(entry, ts, views, now_iso):
+                self._refresh(entry)
+                reached.append(key)
+        channel_id = getattr(self.yt, "channel_id", None)
+        return [Notice(key, self.payload(state.milestones[key], meta, channel_id),
+                       datetime.fromtimestamp(ts, timezone.utc)) for key in reached]
 
     def _gone(self, entries: list[dict], now_iso: str) -> None:
         """The watch page says deleted / private: settled once it has said so for GONE_AFTER (a

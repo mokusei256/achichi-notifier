@@ -3,7 +3,10 @@ destination taking "milestone" notices, and once a day the forecast of when it g
 destinations taking "forecast" notices (milestones.py, milestone_cli.py, notifier.check_milestones)."""
 
 import dataclasses
+import math
+import re
 import time
+from pathlib import Path
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -12,10 +15,11 @@ from achichi_notifier import destinations as dests
 from achichi_notifier import milestone_cli, milestones, notifier, render
 from achichi_notifier.config import ConfigError
 from achichi_notifier.discord_api import PREVIEW_MARK, SUPPRESS_NOTIFICATIONS, is_preview
-from achichi_notifier.milestones import (FAIL_ALERT, FORECAST_HOUR, GONE_AFTER, HOUR, KEEP_POINTS, LOOKS_PER_RUN,
-                                         MAX_FORECASTS, MAX_GAP, MAX_POINTS, MIN_GAP, POINT_EVERY, MilestoneWatch,
-                                         default_goal, forecast, forecast_text, merge, parse_goal, passed_goal,
-                                         prune, record, when)
+from achichi_notifier.milestones import (CLOSE_EVERY, CLOSE_LOOK, CLOSE_MIN_WAIT, CLOSE_UNTIL, FAIL_ALERT, FORECAST_HOUR, GONE_AFTER,
+                                         HOUR, KEEP_POINTS, LOOKS_PER_RUN, MAX_FORECASTS, MAX_GAP, MAX_PAIR_GAP,
+                                         MAX_POINTS, MIN_GAP, POINT_EVERY, RATE_SPAN, RUN_EVERY, MilestoneWatch,
+                                         close, default_goal, forecast, forecast_text, merge, parse_goal,
+                                         passed_goal, prune, recent_rate, record, when)
 from achichi_notifier.state import FileStateStore, State
 from achichi_notifier.youtube import VideoInfo, YouTubeError
 
@@ -37,6 +41,25 @@ def _at(ts):
 
 def _entry(video=VID, goal=GOAL, **extra):
     return {"video": video, "goal": goal, "reg": REG, "done": None, "at": REG, "title": f"title {video}", **extra}
+
+
+class Clock:
+    """The run's clock (notifier._clock / _sleep): seconds slept, plus what the run spent."""
+
+    def __init__(self):
+        self.slept, self.spent = [], 0
+
+    def __call__(self):
+        return sum(self.slept) + self.spent
+
+
+@pytest.fixture(autouse=True)
+def clock(monkeypatch):
+    """The reads near the goal (notifier.run) never sleep for real."""
+    fake = Clock()
+    monkeypatch.setattr(notifier, "_clock", fake)
+    monkeypatch.setattr(notifier, "_sleep", fake.slept.append)
+    return fake
 
 
 @pytest.fixture(autouse=True)
@@ -821,3 +844,343 @@ def test_a_video_given_up_as_gone_reaches_the_admin_channel_even_after_other_ale
     _write_state(tmp_path, state)
     _run(wired)
     assert len([c for c, _, _ in Discord.posted if c == "999"]) == 2  # another one the same day goes too
+
+
+# ---------------------------------------------------------------------- near the goal
+
+
+def test_the_recent_pace_is_from_readings_at_least_ten_minutes_apart():
+    entry = _entry()
+    record(entry, T0, 1_000)
+    assert recent_rate(entry) is None  # one reading
+    record(entry, T0 + RATE_SPAN - 1, 1_100)
+    assert recent_rate(entry) is None  # too close together to say
+    record(entry, T0 + 900, 1_300)
+    assert recent_rate(entry) == pytest.approx(300 / 900)
+    record(entry, T0 + 1_000, 900)  # YouTube lowered the count below the earlier one: no growth, never negative
+    assert recent_rate(entry) == 0
+    apart = _entry(points=[[T0, 1_000]], last=[T0 + MAX_PAIR_GAP + 1, 9_000])
+    assert recent_rate(apart) is None  # says nothing about the hours between
+
+
+def _near(short, at=T0 + HOUR, **extra):
+    """Read an hour before `at` and at `at`, 1 view a second, `short` views from the goal."""
+    return _entry(points=[[at - HOUR, GOAL - short - HOUR]], last=[at, GOAL - short], **extra)
+
+
+def test_close_means_the_recent_pace_could_reach_the_goal_before_the_next_run():
+    now = _at(T0 + HOUR)
+    assert close(_near(CLOSE_LOOK), now)  # 1 view a second: CLOSE_LOOK seconds away
+    assert not close(_near(CLOSE_LOOK + 1), now)
+    assert not close(_near(100), _at(T0 + HOUR + RUN_EVERY + 1))  # not read lately
+    assert not close(_near(100, hit=[T0, GOAL]), now)  # reached: due for its notice
+    assert not close(_near(100, done="removed"), now)
+    assert not close(_entry(last=[T0 + HOUR, GOAL - 1]), now)  # no pace known yet
+    still = _entry(points=[[T0, GOAL - 1]], last=[T0 + HOUR, GOAL - 1])
+    assert not close(still, now)  # not growing
+
+
+def _two_waiting():
+    state = State()
+    state.milestones = {f"{VID}@{GOAL}": _entry(points=[[T0 - HOUR, GOAL - 3_700]]),
+                        f"{VID2}@{GOAL}": _entry(VID2, points=[[T0 - HOUR, 1_000_000]])}
+    return state
+
+
+def test_only_this_run_s_api_counts_make_videos_close():
+    state = _two_waiting()
+    watch = MilestoneWatch(YT(counts={VID: GOAL - 100, VID2: 1_000_100}), _at(T0))
+    watch.run(state, None)
+    assert watch.closing(state, _at(T0)) == [VID]  # 1 view a second, 100 to go; VID2 is far off
+    state = _two_waiting()
+    pages = MilestoneWatch(YT(api=False, pages={VID: {"views": GOAL - 100}, VID2: {"views": 1_000_100}}), _at(T0))
+    pages.run(state, None)
+    assert state.milestones[f"{VID}@{GOAL}"]["last"] == [T0, GOAL - 100] and pages.closing(state, _at(T0)) == []
+    state = _two_waiting()
+    failed = MilestoneWatch(YT(fail="quota", pages={VID: {"views": GOAL - 100}}), _at(T0))
+    failed.run(state, None)
+    assert failed.closing(state, _at(T0)) == []  # never read the watch pages every minute
+
+
+def test_a_recheck_reads_the_close_videos_and_announces_one_that_reached_its_goal():
+    state = _two_waiting()
+    yt = YT(counts={VID: GOAL - 100, VID2: 1_000_100})
+    watch = MilestoneWatch(yt, _at(T0))
+    assert watch.run(state, None) == []
+    yt.counts[VID] = GOAL - 40
+    assert watch.recheck(state, None, _at(T0 + 60)) == [] and yt.api_calls[-1] == [VID]
+    yt.counts[VID] = GOAL + 5
+    [notice] = watch.recheck(state, None, _at(T0 + 120))
+    entry = state.milestones[f"{VID}@{GOAL}"]
+    assert notice.key == f"{VID}@{GOAL}" and notice.payload["content"].startswith(CONTENT)
+    assert entry["hit"] == [T0 + 120, GOAL + 5] and entry["title"] == f"new title {VID}"  # as the page shows it now
+    assert notice.sort_key == _at(T0 + 120)
+    calls = len(yt.api_calls)
+    assert watch.closing(state, _at(T0 + 120)) == [] and watch.recheck(state, None, _at(T0 + 180)) == []
+    assert len(yt.api_calls) == calls  # nothing close: no call
+
+
+def test_a_failed_recheck_ends_the_reads_near_the_goal_for_the_run():
+    state = _two_waiting()
+    yt = YT(counts={VID: GOAL - 100})
+    watch = MilestoneWatch(yt, _at(T0))
+    watch.run(state, None)
+    yt.fail = "quota"
+    assert watch.recheck(state, None, _at(T0 + 60)) == []
+    yt.fail = None
+    assert watch.closing(state, _at(T0 + 60)) == [] and watch.recheck(state, None, _at(T0 + 120)) == []
+    assert len(yt.api_calls) == 2
+
+
+def _close_to_goal(tmp_path, video, short=300):
+    """Read an hour ago at 1 view a second: `short` views from the goal now (on the real clock)."""
+    now = int(time.time())
+    state = _state(tmp_path)
+    state.setdefault("milestones", {})[f"{video}@{GOAL}"] = _entry(points=[[now - HOUR, GOAL - short - HOUR]])
+    _write_state(tmp_path, state)
+
+
+def _counts(monkeypatch, *values):
+    """The API gives these counts of VID, one call after another (the last one from then on)."""
+    calls = []
+
+    def fetch_view_counts(self, ids):
+        calls.append(list(ids))
+        return {VID: values[min(len(calls), len(values)) - 1]}
+
+    monkeypatch.setattr(FakeYouTube, "api_key", "key", raising=False)
+    monkeypatch.setattr(FakeYouTube, "fetch_view_counts", fetch_view_counts, raising=False)
+    return calls
+
+
+def test_near_the_goal_the_run_reads_again_every_minute_and_announces_at_once(wired, tmp_path, monkeypatch, clock):  # noqa: F811
+    _destinations(tmp_path)
+    _close_to_goal(tmp_path, VID)
+    calls = _counts(monkeypatch, GOAL - 300, GOAL - 200, GOAL + 20)
+    FakeYouTube.videos = [_ref_new(), *FakeYouTube.videos]
+    _run(wired)
+    assert clock.slept == [CLOSE_EVERY, CLOSE_EVERY] and calls == [[VID]] * 3
+    assert sorted(_milestone_posts()) == sorted(["1", OWN, FRIEND])  # never "old"
+    first = [p["embeds"][0]["url"] for _, p, _ in Discord.posted][0]
+    assert first == "https://www.youtube.com/watch?v=new00000001"  # the run's own notices went first
+    entry = _state(tmp_path)["milestones"][f"{VID}@{GOAL}"]
+    assert entry["done"] == "announced" and entry["hit"][1] == GOAL + 20
+    _run(wired)
+    assert len(_milestone_posts()) == 3 and clock.slept == [CLOSE_EVERY] * 2  # never twice
+
+
+def test_the_reads_near_the_goal_end_in_time_for_the_next_run(wired, tmp_path, monkeypatch, clock):  # noqa: F811
+    _close_to_goal(tmp_path, VID)
+    calls = _counts(monkeypatch, GOAL - 300)
+    _run(wired)
+    reads = math.ceil(CLOSE_UNTIL / CLOSE_EVERY)  # every minute, the last one at CLOSE_UNTIL
+    assert len(clock.slept) == reads and sum(clock.slept) == CLOSE_UNTIL and max(clock.slept) == CLOSE_EVERY
+    assert len(calls) == 1 + reads and _milestone_posts() == []
+    clock.slept.clear()
+    calls.clear()
+
+    def slow(self, ids):  # the rest of the run took long: too little time left to wait
+        clock.spent = CLOSE_UNTIL - CLOSE_MIN_WAIT + 1
+        calls.append(list(ids))
+        return {VID: GOAL - 300}
+    monkeypatch.setattr(FakeYouTube, "fetch_view_counts", slow, raising=False)
+    _run(wired)
+    assert clock.slept == [] and len(calls) == 1
+
+
+def test_no_reads_near_the_goal_when_stopped_or_nobody_takes_milestones(wired, tmp_path, monkeypatch, clock):  # noqa: F811
+    from achichi_notifier import control
+    _close_to_goal(tmp_path, VID)
+    calls = _counts(monkeypatch, GOAL - 300, GOAL + 20)
+    monkeypatch.setattr(control, "pause_reason", lambda cfg, discord: "stop marker")
+    _run(wired)
+    assert clock.slept == [] and len(calls) == 1
+    answers = iter([None, "stop marker"])  # stopped while waiting: no read after it
+    monkeypatch.setattr(control, "pause_reason", lambda cfg, discord: next(answers))
+    _close_to_goal(tmp_path, VID)
+    calls.clear()
+    _run(wired)
+    assert clock.slept == [CLOSE_EVERY] and len(calls) == 1 and _milestone_posts() == []
+    monkeypatch.setattr(control, "pause_reason", lambda cfg, discord: None)
+    clock.slept.clear()
+    calls.clear()
+    _close_to_goal(tmp_path, VID)
+    wants = dests.Destination.wants
+    monkeypatch.setattr(dests.Destination, "wants", lambda self, kind: kind != "milestone" and wants(self, kind))
+    _run(wired)  # no destination takes milestones
+    assert clock.slept == [] and len(calls) == 1
+
+
+def test_a_goal_reached_near_the_end_that_reached_nobody_goes_with_the_next_run(wired, tmp_path, monkeypatch, clock):  # noqa: F811
+    _destinations(tmp_path)
+    _close_to_goal(tmp_path, VID)
+    _counts(monkeypatch, GOAL - 300, GOAL + 20)
+    Discord.fail = {"1": 503, OWN: 503, FRIEND: 503}
+    _run(wired)
+    entry = _state(tmp_path)["milestones"][f"{VID}@{GOAL}"]
+    assert clock.slept == [CLOSE_EVERY] and entry["hit"][1] == GOAL + 20 and not entry.get("done")
+    Discord.fail = {}
+    _run(wired)
+    assert sorted(_milestone_posts()) == sorted(["1", OWN, FRIEND])
+    assert clock.slept == [CLOSE_EVERY]  # due already: no more waiting
+
+
+def test_the_last_read_near_the_goal_leaves_time_before_the_task_limit():
+    """install.ps1 stops a run at -ExecutionTimeLimit and starts one every -IntervalMinutes."""
+    script = (Path(__file__).resolve().parent.parent / "deploy" / "windows" / "install.ps1").read_text()
+    limit = int(re.search(r"-ExecutionTimeLimit \(New-TimeSpan -Minutes (\d+)\)", script).group(1)) * 60
+    every = int(re.search(r"\[int\]\$IntervalMinutes = (\d+)", script).group(1)) * 60
+    assert RUN_EVERY == every
+    assert CLOSE_UNTIL + milestones.CLOSE_SLACK + 50 <= limit  # the last read, sending and the save fit
+
+
+def test_the_pace_of_a_long_history_is_the_last_hour_s():
+    entry = _entry()
+    for k in range(2 * 24 * 12):  # every run for 2 days: 1 view a second, then 3 the last hour
+        ts = T0 + k * 300
+        record(entry, ts, k * 300 if ts < T0 + 47 * HOUR else 47 * HOUR + (ts - T0 - 47 * HOUR) * 3)
+    assert len(entry["points"]) > 40  # hourly readings kept for days
+    assert recent_rate(entry) == pytest.approx(3, rel=0.1)
+    entry["goal"] = entry["last"][1] + 1_000
+    assert close(entry, _at(entry["last"][0]))  # 3 a second: within CLOSE_LOOK
+
+
+def test_only_videos_the_api_gave_are_read_again():
+    state = _two_waiting()
+    state.milestones[f"{VID2}@{GOAL}"]["points"] = [[T0 - HOUR, GOAL - 3_700]]
+    yt = YT(counts={VID: GOAL - 100}, pages={VID2: {"views": GOAL - 100}})  # the API leaves VID2 out
+    watch = MilestoneWatch(yt, _at(T0))
+    watch.run(state, None)
+    assert state.milestones[f"{VID2}@{GOAL}"]["last"] == [T0, GOAL - 100]  # from its watch page
+    assert watch.closing(state, _at(T0)) == [VID]
+    yt.counts = {}  # now it leaves VID out too
+    assert watch.recheck(state, None, _at(T0 + 60)) == [] and watch.closing(state, _at(T0 + 60)) == []
+
+
+def test_no_reads_near_the_goal_in_a_dry_run(wired, tmp_path, monkeypatch, clock, capsys):  # noqa: F811
+    _close_to_goal(tmp_path, VID)
+    calls = _counts(monkeypatch, GOAL - 300, GOAL + 20)
+    notifier.run(wired, role="primary", dry_run=True)
+    assert clock.slept == [] and len(calls) == 1
+
+
+def test_a_goal_read_near_the_end_is_stamped_when_it_was_read(wired, tmp_path, monkeypatch, clock):  # noqa: F811
+    class Now(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.now(tz) + timedelta(seconds=clock())
+    monkeypatch.setattr(notifier, "datetime", Now)
+    _close_to_goal(tmp_path, VID)
+    _counts(monkeypatch, GOAL - 300, GOAL - 200, GOAL + 20)
+    start = time.time()
+    _run(wired)
+    entry = _state(tmp_path)["milestones"][f"{VID}@{GOAL}"]
+    assert entry["done"] == "announced" and entry["hit"][0] >= start + 2 * CLOSE_EVERY - 1
+
+
+def test_a_failing_read_near_the_goal_never_loses_the_run(wired, tmp_path, monkeypatch, clock):  # noqa: F811
+    _close_to_goal(tmp_path, VID)
+    _counts(monkeypatch, GOAL - 300)
+
+    def boom(self, state, meta, now):
+        raise RuntimeError("bad entry")
+    monkeypatch.setattr(MilestoneWatch, "recheck", boom)
+    FakeYouTube.videos = [_ref_new(), *FakeYouTube.videos]
+    state = _state(tmp_path)
+    state["runners"]["primary"]["last_run"] = "2000-01-01T00:00:00+00:00"
+    _write_state(tmp_path, state)
+    assert _run(wired) == 0
+    assert [p["embeds"][0]["url"] for _, p, _ in Discord.posted] == ["https://www.youtube.com/watch?v=new00000001"]
+    state = _state(tmp_path)  # the run went to its end and saved
+    assert state["runners"]["primary"]["last_run"] > "2026" and "new00000001" in state["videos"]
+
+
+def test_a_run_stopped_while_waiting_keeps_what_it_sent(wired, tmp_path, monkeypatch, clock):  # noqa: F811
+    _close_to_goal(tmp_path, VID)
+    _counts(monkeypatch, GOAL - 300)
+
+    def killed(seconds):  # the task's time limit ends the process
+        raise KeyboardInterrupt
+    monkeypatch.setattr(notifier, "_sleep", killed)
+    FakeYouTube.videos = [_ref_new(), *FakeYouTube.videos]
+    with pytest.raises(KeyboardInterrupt):
+        _run(wired)
+    assert "new00000001" in _state(tmp_path)["videos"]  # saved before waiting: never sent again
+
+
+def _meanwhile(monkeypatch, clock, change):
+    """`change` is made to the stored state during the first wait (as the CLI would)."""
+    def sleep(seconds):
+        if not clock.slept:
+            change()
+        clock.slept.append(seconds)
+    monkeypatch.setattr(notifier, "_sleep", sleep)
+
+
+def test_a_removal_or_destination_change_while_waiting_counts(wired, tmp_path, monkeypatch, clock):  # noqa: F811
+    _destinations(tmp_path)
+    _close_to_goal(tmp_path, VID)
+    _counts(monkeypatch, GOAL - 300, GOAL + 20)
+
+    def remove():
+        store = FileStateStore(tmp_path / "state.json")
+        state = store.load()
+        state.milestones[f"{VID}@{GOAL}"].update(done="removed", reg="2099-01-01T00:00:00+00:00")
+        store.save(state)
+    _meanwhile(monkeypatch, clock, remove)
+    _run(wired)
+    assert _milestone_posts() == [] and _state(tmp_path)["milestones"][f"{VID}@{GOAL}"]["done"] == "removed"
+
+    clock.slept.clear()
+    _close_to_goal(tmp_path, VID)
+    _counts(monkeypatch, GOAL - 300, GOAL + 20)
+
+    def drop_friend():
+        store = FileStateStore(tmp_path / "state.json")
+        state = store.load()
+        state.destinations["friend"]["kinds"] = [k for k in dests.DEFAULT_KINDS if k != "milestone"]
+        state.destinations_updated = "2099-06-01T00:00:00+00:00"
+        store.save(state)
+    _meanwhile(monkeypatch, clock, drop_friend)
+    _run(wired)
+    assert sorted(_milestone_posts()) == sorted(["1", OWN])
+
+
+def test_a_stop_seen_while_waiting_silences_the_rest_of_the_run(wired, tmp_path, monkeypatch, clock):  # noqa: F811
+    from achichi_notifier import control
+    _destinations(tmp_path)
+    _close_to_goal(tmp_path, VID)
+    _counts(monkeypatch, GOAL - 300)
+    FakeYouTube.videos = [_ref_new(), *FakeYouTube.videos]
+    Discord.fail = {FRIEND: 403}  # an alert for #管理 would follow
+    answers = iter([None, "stop marker"])
+    monkeypatch.setattr(control, "pause_reason", lambda cfg, discord: next(answers))
+    _run(wired)
+    assert clock.slept == [CLOSE_EVERY] and not [c for c, _, _ in Discord.posted if c == "999"]
+
+
+
+def test_a_recheck_never_touches_another_goal_of_the_video_already_settled_or_due():
+    state = _two_waiting()
+    state.milestones[f"{VID}@1500000"] = _entry(goal=1_500_000, done="announced", at=REG, hit=[T0 - 24 * HOUR, 1_500_100])
+    state.milestones[f"{VID}@1900000"] = _entry(goal=1_900_000, hit=[T0 - HOUR, 1_900_050])  # due: no destination yet
+    yt = YT(counts={VID: GOAL - 100, VID2: 1_000_100})
+    watch = MilestoneWatch(yt, _at(T0))
+    watch.run(state, None)
+    yt.counts[VID] = GOAL + 5
+    assert [n.key for n in watch.recheck(state, None, _at(T0 + 60))] == [f"{VID}@{GOAL}"]
+    assert state.milestones[f"{VID}@1500000"]["hit"] == [T0 - 24 * HOUR, 1_500_100]
+    assert state.milestones[f"{VID}@1900000"]["hit"] == [T0 - HOUR, 1_900_050]
+
+
+def test_a_goal_nobody_takes_any_more_after_a_wait_is_held_not_settled(wired, tmp_path, monkeypatch, clock):  # noqa: F811
+    _close_to_goal(tmp_path, VID)
+    calls = _counts(monkeypatch, GOAL - 300, GOAL + 20)
+    wants = dests.Destination.wants
+
+    def nobody():  # every destination stops taking milestones while the run waits
+        monkeypatch.setattr(dests.Destination, "wants", lambda self, kind: kind != "milestone" and wants(self, kind))
+    _meanwhile(monkeypatch, clock, nobody)
+    _run(wired)
+    entry = _state(tmp_path)["milestones"][f"{VID}@{GOAL}"]
+    assert _milestone_posts() == [] and len(calls) == 1 and not entry.get("done") and not entry.get("hit")

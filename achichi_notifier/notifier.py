@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import logging
 import os
 import re
 import sys
+import time
 import unicodedata
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
@@ -103,6 +105,7 @@ class CollectResult:
     thumb_problem: str | None = None  # thumbnail checks need a look (see _thumb_alert)
     title_problem: str | None = None  # title checks need a look (the same)
     milestone_problem: str | None = None  # view-count milestone checks need a look (the same)
+    milestone_watch: milestones.MilestoneWatch | None = None  # this run's: reads near the goal (run)
     milestone_gone: tuple = ((), None)  # (keys, report) of gone milestones #管理 has not heard of
     chat_kept: list = field(default_factory=list)  # chat messages kept this run (chat.py)
     queued: set = field(default_factory=set)
@@ -640,6 +643,7 @@ class Notifier:
             return
         result.milestone_problem = watch.problem
         result.milestone_gone = watch.gone_reports(state)
+        result.milestone_watch = watch
         if notices and not any(d.wants("milestone") for d in dests.resolve(self.cfg, state)):
             log.warning("%d view-count milestone(s) reached, but no destination takes milestone notices: "
                         "held until one does", len(notices))
@@ -1305,7 +1309,12 @@ class _RecentlyPosted:
             self.cache[channel_id].append((url, text or ""))
 
 
+_sleep = time.sleep  # tests replace these two (the reads near a view-count goal)
+_clock = time.monotonic
+
+
 def run(cfg: Config, role: str = "primary", dry_run: bool = False) -> int:
+    started = _clock()
     if role not in ROLES:
         raise ValueError(f"role must be one of {ROLES}")
     discord = DiscordClient(cfg.discord_token) if cfg.discord_token else None
@@ -1386,9 +1395,50 @@ def run(cfg: Config, role: str = "primary", dry_run: bool = False) -> int:
         "everywhere" (reached no destination: the whole item is tried again next run)."""
         failed_destinations.setdefault((name, category), []).append((detail, url))
 
+    late_stop = None  # a stop seen while waiting near a view-count goal: nothing more is sent
+
+    def near_goal():
+        """After this run's notices: the videos that could pass their view-count goal before the
+        next run (milestones.close) read again every CLOSE_EVERY, the last time at CLOSE_UNTIL
+        into the run, each one that reached it announced at once (sent by the loop below). The
+        state is saved first, so a run the task's time limit stops loses only these reads, and
+        the stored one is taken in after each wait, so a `milestone --remove` or `dest` change
+        made meanwhile counts. Whatever goes wrong here only ends these reads."""
+        nonlocal targets_all, late_stop
+        watch = result.milestone_watch
+        if (watch is None or mode != "full" or dry_run or sender is None
+                or not any(d.wants("milestone") for d in targets_all)):
+            return
+        saved = False
+        try:
+            while videos := watch.closing(state, datetime.now(timezone.utc)):
+                if milestones.CLOSE_UNTIL - (_clock() - started) < milestones.CLOSE_MIN_WAIT:
+                    return
+                if not saved:
+                    log.info("milestone: %s close to the goal; reading again every %d s",
+                             ", ".join(videos), milestones.CLOSE_EVERY)
+                    store.save(state)
+                    saved = True
+                _sleep(max(0.0, min(milestones.CLOSE_EVERY, milestones.CLOSE_UNTIL - (_clock() - started))))
+                if reason := control.pause_reason(cfg, discord):
+                    late_stop = reason
+                    log.warning("stopped (%s) while waiting near a view-count goal: nothing more is sent "
+                                "this run", reason)
+                    return
+                state.merge_from(store.load())
+                targets_all = dests.resolve(cfg, state)
+                if (_clock() - started > milestones.CLOSE_UNTIL + milestones.CLOSE_SLACK
+                        or not any(d.wants("milestone") for d in targets_all)):
+                    return
+                for notice in watch.recheck(state, result.meta, datetime.now(timezone.utc)):
+                    yield Notification(kind="milestone", item_type="milestone", item_id=notice.key,
+                                       sort_key=notice.sort_key, payload=notice.payload)
+        except Exception:  # noqa: BLE001
+            log.exception("reading the videos near their view-count goal failed; the next run reads them")
+
     if not dry_run and sender is not None:
         delivered_total += _retry_undelivered(state, sender, recent, targets_all)
-    for note in result.notifications:
+    for note in itertools.chain(result.notifications, near_goal()):
         targets = _targets_by_channel(targets_all, note.kind)
         if stopped:
             if targets:  # would have gone out: list it for `resume`, never send it later
@@ -1471,6 +1521,8 @@ def run(cfg: Config, role: str = "primary", dry_run: bool = False) -> int:
                      sent_or_present)
     if stopped:
         muted_total += _hold_back_chats(state, targets_all, stopped)
+    if late_stop:
+        sender = None  # stopped meanwhile: no #管理 alerts either (control.py)
     if failed_destinations and not dry_run:
         _destination_alert(cfg, sender, state, failed_destinations)
     if not dry_run:
@@ -1492,7 +1544,8 @@ def run(cfg: Config, role: str = "primary", dry_run: bool = False) -> int:
     store.save(state)
     log.info("done (%s): %d message(s) sent, %d already posted, %d source error(s), %d undelivered%s", mode,
              delivered_total, skipped, len(result.errors), send_failures,
-             f", stopped: {muted_total} held back" if stopped else "")
+             f", stopped: {muted_total} held back" if stopped
+             else f", stopped while waiting near a view-count goal ({late_stop})" if late_stop else "")
     return 1 if send_failures else 0
 
 
