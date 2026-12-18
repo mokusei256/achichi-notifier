@@ -25,6 +25,10 @@ HEADLINES = {
     "title_live": "✏️ タイトルが変更されました",
     "title_video": "✏️ タイトルが変更されました",
     "title_short": "✏️ タイトルが変更されました",
+    # The start time of this channel's stream slot (already announced) was moved.
+    "live_reschedule": "🕒 配信の開始予定時刻が変更されました",
+    # A slot of this channel begins in about five minutes (the user's own server only).
+    "live_soon": "⏰ まもなく配信が始まります",
     # This channel's message in a live chat registered with `chat` (e.g. the free chat).
     "chat": "💬 チャット欄に書き込みがありました",
     "chat_pinned": "📌 チャット欄のメッセージが固定されました",
@@ -54,6 +58,7 @@ GROUPS = {
     "thumb_live": "live", "thumb_video": "video", "thumb_short": "short",
     "chat": "live", "chat_pinned": "live",
     "title_live": "live", "title_video": "video", "title_short": "short",
+    "live_reschedule": "live", "live_soon": "live",
     "schedule": "live",
     "milestone": "video", "milestone_forecast": "video",
 }
@@ -63,10 +68,13 @@ DEST_KINDS = {"member_post": "member_post", "member_post_edit": "member_post_edi
               "thumb_live": "thumbnail", "thumb_video": "thumbnail", "thumb_short": "thumbnail",
               "chat": "chat", "chat_pinned": "chat",
               "title_live": "title", "title_video": "title", "title_short": "title",
+              "live_reschedule": "reschedule", "live_soon": "reminder",
               "schedule": "schedule", "milestone": "milestone", "milestone_forecast": "forecast"}
 _JST = timezone(timedelta(hours=9))
 THUMB_COLOR = 0xF1C40F
 TITLE_COLOR = 0x1ABC9C
+RESCHEDULE_COLOR = 0xE67E22
+REMINDER_COLOR = 0xF39C12
 SCHEDULE_COLOR = 0x3498DB
 MILESTONE_COLOR = 0xFFB300
 FORECAST_COLOR = 0x607D8B
@@ -330,6 +338,52 @@ def title_payload(kind: str, url: str, old: str, new: str, label: str, meta: Cha
     if author := _author(meta):
         embed["author"] = author
     return {"content": _content(kind, None), "embeds": [embed], "allowed_mentions": _allowed_mentions(None)}
+
+
+def _shift(old: datetime, new: datetime) -> str:
+    """How far a start time moved, e.g. "1時間30分遅くなりました"."""
+    minutes = round(abs((new - old).total_seconds()) / 60)
+    days, rest = divmod(minutes, 24 * 60)
+    hours, minutes = divmod(rest, 60)
+    span = "".join(f"{n}{unit}" for n, unit in ((days, "日"), (hours, "時間"), (minutes, "分")) if n)
+    return f"{span or '1分未満'}{'遅く' if new > old else '早く'}なりました"
+
+
+def reschedule_payload(url: str, title: str, old: datetime, new: datetime, meta: ChannelMeta | None,
+                       changed: datetime, image: str, sample: bool = False) -> dict:
+    """A stream slot's start time was moved: the old and the new one, with its thumbnail.
+    sample: a made-up move (preview), said so where everyone reading it sees it."""
+    note = "【見本・実際の変更ではありません】\n" if sample else ""
+    embed: dict = {
+        "title": _cut(title, 256),
+        "url": url,
+        "color": RESCHEDULE_COLOR,
+        "description": f"{note}開始予定が{_shift(old, new)}。",
+        "fields": [{"name": "変更前", "value": f"<t:{int(old.timestamp())}:F>", "inline": False},
+                   {"name": "変更後", "value": _discord_time(new), "inline": False}],
+        "thumbnail": {"url": image},
+        "footer": {"text": "YouTube・開始予定時刻の変更" + ("（見本）" if sample else "")},
+        "timestamp": changed.isoformat(),
+    }
+    if author := _author(meta):
+        embed["author"] = author
+    return {"content": _content("live_reschedule", None), "embeds": [embed],
+            "allowed_mentions": _allowed_mentions(None)}
+
+
+def reminder_payload(url: str, title: str, start: datetime, meta: ChannelMeta | None, image: str) -> dict:
+    """A stream slot begins in about five minutes: when, with its thumbnail."""
+    embed: dict = {
+        "title": _cut(title, 256),
+        "url": url,
+        "color": REMINDER_COLOR,
+        "fields": [{"name": "開始予定", "value": _discord_time(start), "inline": False}],
+        "image": {"url": image},
+        "footer": {"text": "YouTube・まもなく開始"},
+    }
+    if author := _author(meta):
+        embed["author"] = author
+    return {"content": _content("live_soon", None), "embeds": [embed], "allowed_mentions": _allowed_mentions(None)}
 
 
 def chat_payload(entry: dict, url: str, stream_title: str | None, meta: ChannelMeta | None,

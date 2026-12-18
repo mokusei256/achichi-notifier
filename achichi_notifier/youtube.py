@@ -77,6 +77,9 @@ class VideoRef:
     live_hint: str | None = None  # "upcoming" | "live" | None (from tab badges)
     # The title as a channel tab lists it (not RSS, whose copy can lag): titles.py goes by it.
     listed_title: str | None = None
+    # A slot's start time as a channel tab writes it (e.g. "2026/12/19 3:00 に公開予定", in a time
+    # zone of YouTube's choosing): a change makes the bot read the exact time on the watch page.
+    listed_start: str | None = None
 
     def merge(self, other: VideoRef) -> None:
         self.sources |= other.sources
@@ -86,6 +89,7 @@ class VideoRef:
         self.published = self.published or other.published
         self.live_hint = self.live_hint or other.live_hint
         self.listed_title = self.listed_title or other.listed_title
+        self.listed_start = self.listed_start or other.listed_start
 
 
 @dataclass
@@ -300,6 +304,18 @@ def _lockup_live_hint(lockup: dict) -> str | None:
     return None
 
 
+_START_WORDS = ("公開予定", "配信予定", "Scheduled for", "Premieres")
+
+
+def _lockup_listed_start(lockup: dict) -> str | None:
+    """An upcoming lockup's start time as written (not the "N 人が待機中" count beside it)."""
+    rows = _dig(lockup, "metadata", "lockupMetadataViewModel", "metadata",
+                "contentMetadataViewModel", "metadataRows") or []
+    texts = [_dig(part, "text", "content") or "" for row in rows for part in row.get("metadataParts", [])]
+    return next((t.strip() for t in texts
+                 if any(w in t for w in _START_WORDS) and any(c.isdigit() for c in t)), None)
+
+
 def parse_tab_videos(data: dict, source: str) -> list[VideoRef]:
     return parse_video_items(_selected_tab_content(data), source)
 
@@ -309,7 +325,7 @@ def parse_video_items(content: Any, source: str) -> list[VideoRef]:
     refs: list[VideoRef] = []
     seen: set[str] = set()
     for node in _walk(content):
-        video_id = title = live_hint = None
+        video_id = title = live_hint = listed_start = None
         is_short = source == "shorts"
         members = False
         if isinstance(lockup := node.get("lockupViewModel"), dict):
@@ -322,6 +338,7 @@ def parse_video_items(content: Any, source: str) -> list[VideoRef]:
                 _dig(lockup, "metadata", "lockupMetadataViewModel", "metadata"),
             )
             live_hint = _lockup_live_hint(lockup)
+            listed_start = _lockup_listed_start(lockup) if live_hint == "upcoming" else None
         elif isinstance(shorts := node.get("shortsLockupViewModel"), dict):
             video_id = _dig(shorts, "onTap", "innertubeCommand", "reelWatchEndpoint", "videoId")
             if not video_id:
@@ -338,12 +355,14 @@ def parse_video_items(content: Any, source: str) -> list[VideoRef]:
                     is_short = is_short or key == "reelItemRenderer"
                     if renderer.get("upcomingEventData"):
                         live_hint = "upcoming"
+                        start = _dig(renderer, "upcomingEventData", "startTime")
+                        listed_start = f"unix {start}" if start else None
                     break
         if not video_id or video_id in seen or not VIDEO_ID_RE.fullmatch(video_id):
             continue
         seen.add(video_id)
         refs.append(VideoRef(video_id, {source}, is_short, members, title or None, None, live_hint,
-                             listed_title=title or None))
+                             listed_title=title or None, listed_start=listed_start))
     return refs
 
 

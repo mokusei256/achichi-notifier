@@ -27,12 +27,13 @@ MAIN = "main"
 # are notifications of their own that go, the same way, only to a `dest add` destination whose
 # --kinds list them: schedule = the free chat slot's thumbnail (the weekly schedule) changed;
 # forecast = once a day, when the videos registered with `milestone` should reach their view
-# counts. milestone (a registered video passed its view count) is an ordinary kind.
+# counts; reminder = a stream slot begins in about five minutes. milestone (a registered video
+# passed its view count) and reschedule (a stream slot's start time was moved) are ordinary kinds.
 KIND_CHOICES = ("video", "short", "live", "post", "member_post", "collab", "thumbnail", "title", "chat",
-                "member_post_edit", "edit_lines", "schedule", "milestone", "forecast")
+                "member_post_edit", "edit_lines", "schedule", "milestone", "forecast", "reschedule", "reminder")
 OPT_IN_KINDS = ("collab",)
 EXTRA_KINDS = {"edit_lines": "member_post_edit"}  # extra -> the kind whose notices carry it
-TRIAL_KINDS = ("schedule", "forecast")
+TRIAL_KINDS = ("schedule", "forecast", "reminder")
 DEFAULT_KINDS = tuple(k for k in KIND_CHOICES
                       if k not in OPT_IN_KINDS and k not in EXTRA_KINDS and k not in TRIAL_KINDS)
 MAIN_KINDS = tuple(k for k in KIND_CHOICES if k not in EXTRA_KINDS and k not in TRIAL_KINDS)

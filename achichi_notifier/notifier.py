@@ -57,6 +57,18 @@ WATCH_RECHECK = timedelta(minutes=30)
 # LIVE_WAIT past its start and has stayed unreadable this long (not on one failed fetch).
 WATCH_UNREADABLE = timedelta(hours=1)
 RUN_SLACK = timedelta(minutes=1)  # runs start a few seconds apart from the 5-minute grid
+# A slot of this channel whose start time moved (Notifier._moved): announced when its watch page
+# shows a start at least MOVE_MIN off the one known. The channel tab writes each slot's start
+# time too (in a time zone of YouTube's choosing): when that text changes, the watch page is read
+# before the slot's window, up to START_RELOOKS slots per run besides the start checks.
+MOVE_MIN = timedelta(minutes=1)
+START_RELOOKS = 3
+RELOOK_AGAIN = timedelta(minutes=30)  # after a watch page that could not be read, for such a look
+# A slot of this channel about to begin (Notifier._queue_reminders): one notice for the
+# destinations taking "reminder" (the user's own server), from the run nearest REMIND_BEFORE
+# before its start time (runs come every 5 minutes: from REMIND_BEFORE + REMIND_EARLY before it).
+REMIND_BEFORE = timedelta(minutes=5)
+REMIND_EARLY = timedelta(minutes=2, seconds=30)
 LIVE_FINAL = ("started", "ended", "excluded", "not_live", "removed")
 START_HEADLINE = render.HEADLINES["live_now"]
 
@@ -195,10 +207,10 @@ def _wait_live(state: State, video_id: str, scheduled: datetime | None) -> None:
     old = state.live.get(video_id, {})
     entry = {**old,  # keeps e.g. "external" (watch CLI)
              "scheduled": scheduled.isoformat() if scheduled else None, "done": None, "at": now_iso()}
-    if old.get("external") and old.get("done") in ("stale", "unreadable"):
-        # A `watch` entry the bot gave up on comes back (e.g. listed here with a new start
-        # time): a newer "reg" keeps the stored given-up copy from winning the merge ("started"
-        # still wins). A removal by the user is not undone this way.
+    if old.get("done") in ("stale", "unreadable"):
+        # A stream the bot gave up on comes back (a `watch` entry listed here, or a slot of this
+        # channel put off to a new start time): a newer "reg" keeps the stored given-up copy from
+        # winning the merge ("started" still wins). A removal by the user is not undone this way.
         entry["reg"] = next_reg(old)
     state.live[video_id] = entry
 
@@ -248,6 +260,19 @@ def _mark_handled(state: State, note: Notification) -> None:
         return
     if note.item_type == "post_edit":
         post_edits.settle(state, note.item_id, now_iso())
+        return
+    if note.item_type == "soon":
+        video_id, _, unix = note.item_id.partition("@")
+        entry = state.live.get(video_id)
+        if entry is not None:  # reminded for this start time: never again (a new time gets its own)
+            entry["reminded"] = as_int(unix)
+        return
+    if note.item_type == "reschedule":
+        video_id, _, n = note.item_id.partition("@")
+        entry = state.live.get(video_id)
+        if entry is not None:
+            entry.pop("moved", None)  # announced: never again
+            entry["moves"] = max(as_int(entry.get("moves")), as_int(n))
         return
     if note.item_type == "milestone":
         entry = state.milestones.get(note.item_id)
@@ -304,6 +329,8 @@ class Notifier:
         self.listed: set[str] = set()  # video ids in this run's channel tabs / RSS
         self.listing_complete = False  # every tab answered with videos this run
         self.refs: list[VideoRef] = []  # this run's listing (for check_thumbnails)
+        # This channel's slots whose watch page this run read as still upcoming (reminders go by it).
+        self.read_upcoming: set[str] = set()
         self.dry_run = False
 
     # ------------------------------------------------------------------ videos
@@ -408,6 +435,9 @@ class Notifier:
             ))
             if info.kind == "live_upcoming":
                 _wait_live(state, ref.video_id, info.scheduled_start)  # announce its start later
+                if ref.listed_start:  # as the tab writes it with this start time: a change is looked at
+                    state.live[ref.video_id]["listed_start"] = ref.listed_start
+                state.live[ref.video_id].update(title=info.title, thumb=info.thumbnail)
             elif info.kind == "live_now" and entry.get("external"):
                 # Keep a `watch` entry due every run until this notice is delivered, also if the
                 # tabs stop listing it. It is settled as "started" once delivered (_mark_handled).
@@ -426,9 +456,10 @@ class Notifier:
         here, with this channel's slots). Up to LIVE_CHECKS_PER_RUN pages are looked at here per
         run, and as many again by _check_watched, so this channel's slots never use up the looks
         for streams elsewhere."""
-        checks, looked = 0, set()
+        checks, relooks, capped, looked = 0, 0, False, set()
         self.listed = {ref.video_id for ref in refs}
         for ref in refs:
+            relook = False
             video_id = ref.video_id
             if video_id not in state.videos:
                 continue  # new this run: check_videos announces it (or it waits for a retry)
@@ -451,7 +482,11 @@ class Notifier:
             if ref.live_hint == "live":
                 pass  # the tab says it is on air
             elif done:
-                continue  # stale (never began): only a live badge brings it back
+                # Stale (never began): only a live badge brings it back, or for this channel's
+                # slot a start time the tab writes differently (put off: _live_status revives it).
+                if done != "stale" or not self._relook_due(entry, ref, relooks):
+                    continue
+                relook = True
             elif not entry or not entry.get("scheduled"):
                 # Start time unknown: a slot seen before start tracking existed, or one whose
                 # watch page could not be read. Learn it: again LIVE_START_LEAD after a readable
@@ -462,20 +497,39 @@ class Notifier:
             else:
                 scheduled = parse_time(entry.get("scheduled"))
                 if scheduled is None or self.now < scheduled - LIVE_START_LEAD:
-                    continue
+                    # Before its window: looked at only when the tab writes its start time
+                    # differently from the last look (it may have moved: _moved tells).
+                    if not self._relook_due(entry, ref, relooks):
+                        continue
+                    relook = True
             if excluded_stream(self.cfg, "live_now", ref.title):
                 _settle_live(state, video_id, "excluded")
                 continue
-            if checks >= LIVE_CHECKS_PER_RUN:
-                log.info("more than %d streams to check for a start; the rest wait for the next run",
-                         LIVE_CHECKS_PER_RUN)
-                break  # a waiting `watch` stream left out here: _check_watched, on its schedule
-            checks += 1
+            if relook:
+                relooks += 1
+            elif checks >= LIVE_CHECKS_PER_RUN:
+                if not capped:
+                    log.info("more than %d streams to check for a start; the rest wait for the next run",
+                             LIVE_CHECKS_PER_RUN)
+                    capped = True
+                continue  # a waiting `watch` stream left out here: _check_watched, on its schedule
+            else:
+                checks += 1
             looked.add(video_id)
             if entry.get("external"):
                 entry["checked"] = self.now.isoformat()
             self._live_status(state, result, ref, self.yt.fetch_video_info(ref))
         self._check_watched(state, result, looked)
+        self._queue_moves(state, result)
+        self._queue_reminders(state, result)
+
+    def _relook_due(self, entry: dict, ref: VideoRef, relooks: int) -> bool:
+        """This channel's slot whose start time the tab writes differently from the last look
+        (START_RELOOKS a run), unless its watch page could not be read within RELOOK_AGAIN."""
+        failed = parse_time(entry.get("relook_failed"))
+        return (not entry.get("external") and ref.listed_start is not None
+                and ref.listed_start != entry.get("listed_start") and relooks < START_RELOOKS
+                and (failed is None or self.now - failed >= RELOOK_AGAIN))
 
     def _check_watched(self, state: State, result: CollectResult, looked: set) -> None:
         """Streams registered with `watch` (e.g. a collab on another channel): no tab lists
@@ -523,6 +577,7 @@ class Notifier:
         video_id = ref.video_id
         if info.from_watch_page and video_id in state.live:
             state.live[video_id].pop("unreadable_since", None)
+            state.live[video_id].pop("relook_failed", None)
         if excluded_stream(self.cfg, info.kind, info.title):
             _settle_live(state, video_id, "excluded")
         elif info.kind == "live_now":
@@ -550,6 +605,8 @@ class Notifier:
             # stays unreadable (deleted or made private) is given up once it is LIVE_WAIT past its
             # start and has been unreadable for WATCH_UNREADABLE.
             entry = state.live.get(video_id)
+            if entry is not None and not entry.get("external"):
+                entry["relook_failed"] = now_iso()  # a look for a changed start time waits a while
             if entry is not None and entry.get("external"):
                 if entry.get("scheduled"):  # look again in LIVE_START_LEAD rather than WATCH_RECHECK
                     entry["checked"] = (self.now - WATCH_RECHECK + LIVE_START_LEAD).isoformat()
@@ -573,13 +630,96 @@ class Notifier:
                 log.info("stream %s has not begun %s after its start time; no longer checked",
                          video_id, LIVE_WAIT)
                 _settle_live(state, video_id, "stale")
+                if not entry.get("external") and ref.listed_start:  # looked at again once that changes
+                    state.live[video_id]["listed_start"] = ref.listed_start
             else:
+                before = parse_time(entry.get("scheduled"))
                 _wait_live(state, video_id, scheduled)
+                if not entry.get("external"):  # this channel's slots only
+                    self._moved(state, ref, info, before)
+                    self.read_upcoming.add(video_id)
         elif info.kind == "live_archive":
             log.info("stream %s was already over when checked; no start notice", video_id)
             _settle_live(state, video_id, "ended")
         else:
             _settle_live(state, video_id, "not_live")
+
+    def _moved(self, state: State, ref: VideoRef, info: VideoInfo, before: datetime | None) -> None:
+        """A slot's start time read on its watch page: one at least MOVE_MIN off the one known
+        is due for a notice (_queue_moves; moves before it went out add up, from the first
+        time). How the tab writes the start time is kept, so only a change is looked at again."""
+        entry = state.live[ref.video_id]
+        if ref.listed_start:
+            entry["listed_start"] = ref.listed_start
+        entry.update(title=info.title, thumb=info.thumbnail)  # for its notices (_queue_reminders)
+        new = info.scheduled_start
+        if before is None or new is None or abs(new - before) < MOVE_MIN:
+            return
+        if new <= self.now:  # moved to a time already past (a slot given up, looked at late): no news
+            entry.pop("moved", None)
+            return
+        due = entry.get("moved") if isinstance(entry.get("moved"), dict) else {}
+        first = parse_time(due.get("from")) or before
+        if abs(new - first) < MOVE_MIN:  # moved back before the notice went out: nothing to say
+            entry.pop("moved", None)
+            return
+        entry["moved"] = {"from": first.isoformat(), "to": new.isoformat(), "at": self.now.isoformat(),
+                          "title": info.title, "thumb": info.thumbnail}
+        log.info("stream %s start moved: %s -> %s", ref.video_id, first.isoformat(), new.isoformat())
+
+    def _queue_moves(self, state: State, result: CollectResult) -> None:
+        """A notice for each moved start time not announced yet (again next run when it reached
+        nobody). None once the stream began or the slot was given up."""
+        for video_id, entry in sorted(state.live.items()):
+            moved = entry.get("moved")
+            if entry.get("done") or entry.get("external") or not isinstance(moved, dict):
+                continue
+            if ("live_start", video_id) in result.queued:  # on air now: when it was to start is moot
+                entry.pop("moved", None)
+                continue
+            old, new = parse_time(moved.get("from")), parse_time(moved.get("to"))
+            if old is None or new is None:
+                continue
+            n = as_int(entry.get("moves")) + 1
+            at = parse_time(moved.get("at")) or self.now
+            # The link tells this move from the slot's other ones (also a later move counted the
+            # same after a send that looked failed but went through: the new time differs).
+            url = f"https://www.youtube.com/watch?v={video_id}#start-{n}-{int(new.timestamp())}"
+            result.queue(Notification(
+                kind="live_reschedule", item_type="reschedule", item_id=f"{video_id}@{n}", sort_key=at,
+                payload=render.reschedule_payload(
+                    url, moved.get("title") or video_id,
+                    old, new, result.meta, at,
+                    moved.get("thumb") or f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"),
+            ))
+
+    def _queue_reminders(self, state: State, result: CollectResult) -> None:
+        """A notice for each slot of this channel about to begin (REMIND_BEFORE), once for its
+        start time (again when that moves). Only for a slot whose watch page this run read as
+        still upcoming (a slot deleted, made private or replaced keeps its stored time: never
+        reminded, nor one on air). None when its slot notice goes out this run (that says it all)."""
+        for video_id, entry in sorted(state.live.items()):
+            if entry.get("done") or entry.get("external"):
+                continue
+            start = parse_time(entry.get("scheduled"))
+            if start is None or not start - REMIND_BEFORE - REMIND_EARLY <= self.now < start:
+                continue
+            unix = int(start.timestamp())
+            if as_int(entry.get("reminded")) == unix:
+                continue
+            if ("video", video_id) in result.queued:
+                entry["reminded"] = unix  # its slot notice, sent just now, says when it begins
+                continue
+            if video_id not in self.read_upcoming:
+                continue
+            title = entry.get("title") or video_id  # read on its watch page this run (_moved)
+            result.queue(Notification(
+                kind="live_soon", item_type="soon", item_id=f"{video_id}@{unix}",
+                sort_key=start - REMIND_BEFORE,
+                payload=render.reminder_payload(
+                    f"https://www.youtube.com/watch?v={video_id}#soon-{unix}", title, start, result.meta,
+                    entry.get("thumb") or f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"),
+            ))
 
     # ------------------------------------------------------------------ thumbnails
 
@@ -1145,6 +1285,22 @@ def _extra_channels(targets_all, extra: str | None, kind: str) -> set[str]:
             if all(dest.shows(extra, kind) for dest in dests_here)}
 
 
+def _live_notice_moot(state: State, entry: dict, now: datetime) -> bool:
+    """A reminder or start-time change left for one destination that no longer says what is
+    true: the stream began or was given up, its start time moved again, or (a reminder) the
+    start time passed. Its link ends in the start time it speaks of."""
+    if entry.get("item_type") not in ("soon", "reschedule"):
+        return False
+    url = str(entry.get("url") or "")
+    video_id = url.partition("watch?v=")[2].partition("#")[0]
+    target = re.search(r"-(\d+)$", url)
+    live = state.live.get(video_id) or {}
+    scheduled = parse_time(live.get("scheduled"))
+    if live.get("done") or scheduled is None or target is None or int(scheduled.timestamp()) != int(target[1]):
+        return True
+    return entry.get("item_type") == "soon" and now >= scheduled
+
+
 def _retry_undelivered(state: State, discord: DiscordClient, recent, targets_all=()) -> int:
     """Re-send notifications that missed one channel because of temporary trouble.
     Uses the settings as they are now: if no destination takes this kind on this channel any
@@ -1162,6 +1318,9 @@ def _retry_undelivered(state: State, discord: DiscordClient, recent, targets_all
             # The thumbnail changed again since: the retry would show the newer picture. The
             # newer change's notice shows this version as its "before" instead.
             entry["done"] = now_iso()
+            continue
+        if _live_notice_moot(state, entry, now):
+            entry["done"] = now_iso()  # no longer true: dropped quietly
             continue
         current = _targets_by_channel(targets_all, kind).get(channel) if kind in render.GROUPS else None
         if current is None or not isinstance(payload, dict):
@@ -1589,6 +1748,30 @@ def preview(cfg: Config, send: bool = False, dest_name: str = dests.MAIN, force:
     for info in picked.values():
         notes.append(Notification(info.kind, "video", info.video_id, notifier.now,
                                   render.video_payload(info, result.meta, None)))
+    if only is not None and "reschedule" in only:  # no real move to show: an example on the next slot
+        slot = next((ref for ref in refs if "streams" in ref.sources and ref.live_hint == "upcoming"
+                     and not excluded_stream(cfg, "live_upcoming", ref.listed_title or ref.title)), None)
+        info = yt.fetch_video_info(slot) if slot is not None else None
+        if info is None or info.kind != "live_upcoming" or info.scheduled_start is None:
+            result.errors.append("reschedule: no open stream slot with a start time is listed")
+        else:
+            print("reschedule: 見本です（次の配信枠の開始予定を 30 分遅らせた例で、実際の変更ではありません）")
+            notes.append(Notification("live_reschedule", "reschedule", f"{info.video_id}@preview", notifier.now,
+                                      render.reschedule_payload(
+                                          f"{info.url}#start-preview", info.title, info.scheduled_start,
+                                          info.scheduled_start + timedelta(minutes=30), result.meta,
+                                          notifier.now, info.thumbnail, sample=True)))
+    if only is not None and "reminder" in only:  # the next slot, as its reminder will look
+        slot = next((ref for ref in refs if "streams" in ref.sources and ref.live_hint == "upcoming"
+                     and not excluded_stream(cfg, "live_upcoming", ref.listed_title or ref.title)), None)
+        info = yt.fetch_video_info(slot) if slot is not None else None
+        if info is None or info.kind != "live_upcoming" or info.scheduled_start is None:
+            result.errors.append("reminder: no open stream slot with a start time is listed")
+        else:
+            unix = int(info.scheduled_start.timestamp())
+            notes.append(Notification("live_soon", "soon", f"{info.video_id}@preview", notifier.now,
+                                      render.reminder_payload(f"{info.url}#soon-{unix}", info.title,
+                                                              info.scheduled_start, result.meta, info.thumbnail)))
     free_chat = next((ref for ref in refs if "streams" in ref.sources and ref.live_hint in ("upcoming", "live")
                       and excluded_stream(cfg, "live_upcoming", ref.listed_title or ref.title)), None)
     if only is not None and "schedule" in only and free_chat is None:

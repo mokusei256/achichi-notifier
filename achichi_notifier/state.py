@@ -159,6 +159,9 @@ class State:
     # {scheduled: start time or None, done: None while waiting, else why it is settled
     # ("started" = start announced or held back, "ended", "excluded", "stale", "not_live",
     # "removed", "unreadable"), at}. Entries from `watch` also carry external, reg, checked...
+    # This channel's slots also carry listed_start (the start time as the tab wrote it at the last
+    # watch-page look), moved ({from, to, at, title, thumb}: a moved start time due for its
+    # notice) and moves (how many were announced) (Notifier._moved / _queue_moves).
     live: dict[str, dict] = field(default_factory=dict)
     # Thumbnails of this channel's videos (see thumbnails.py): video_id -> {v: the version
     # announced last (at first the one found), seen: the newest found (newer than v: a notice is

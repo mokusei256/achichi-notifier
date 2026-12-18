@@ -339,7 +339,9 @@ def main(argv: list[str] | None = None) -> int:
                        f"edit_lines adds line numbers to member_post_edit notices; "
                        f"schedule = the free chat slot's thumbnail, the weekly schedule; "
                        f"milestone = a video registered with `milestone` passed its view count; "
-                       f"forecast = once a day, when those videos should get there)")
+                       f"forecast = once a day, when those videos should get there; "
+                       f"reschedule = a stream slot's start time was moved; "
+                       f"reminder = a stream slot begins in about five minutes)")
     for key in dests.MENTION_KINDS:
         d_add.add_argument(f"--mention-{key.replace('_', '-')}", dest=f"mention_{key}",
                            help=f"mention for {key}, e.g. '<@&ROLE_ID>' or @everyone")
